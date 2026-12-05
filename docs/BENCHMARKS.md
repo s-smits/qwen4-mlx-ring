@@ -6,6 +6,8 @@ All measurements below were collected on four fanless M1 MacBook Airs (two 16 GB
 
 Every wire compression and KV quantization setting was evaluated against a frozen uncompressed **`K=0`, `bf16` wire, `bf16` KV, `B=1`** baseline (`benchmarks/refs/qwen4_1024_k0_bf16_ref.json`, `PPL = 1.1165`):
 
+The current verifier applies four limits to the unrounded measurements on the frozen reference. Mean absolute log-probability difference must be at most 0.0368 nats, its 95th percentile at most 0.220 nats, perplexity increase at most 0.0105, and top-1 agreement at least 97.46% (998 of 1,024 tokens). The table records the verdicts used when those runs were made.
+
 | Configuration | Wire Payload | `conc=8` True CWin (`1,024`t) | `conc=8` Wall (`1,024`t) | Greedy Top-1 Match (`n=1,024`) | Mean `|Δ logprob|` | Perplexity (`ΔPPL`) | Gate |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | `bf16` wire, `R0/R1 bf16`, `R2 kv4`, `R3 kv8` | `80.0 KiB/hop` | `39.5 tok/s` | `31.1 tok/s` | `98.34%` | `0.0251 nats` | `1.1200 (+0.0035)` | Baseline KV floor |

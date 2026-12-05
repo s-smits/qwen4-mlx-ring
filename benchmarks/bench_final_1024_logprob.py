@@ -4,7 +4,7 @@
        - Whole-request wall tok/s, strict common-window sustained decode tok/s, sum-decode tok/s, p50/p95 TTFT
   2. Teacher-forced 1024-token logprob difference check vs saved untouched K=0 bf16 B=1 reference:
        - mean_abs_logprob_diff (nats), p95_abs_logprob_diff, max_abs_logprob_diff, top1_agreement (%), perplexity delta
-       - Fails closed if mean_abs_logprob_diff > 0.05 or top1_agreement < 97.0%!
+       - Compares unrounded mean, p95, top-1 agreement and perplexity delta against the quality floor.
 """
 from __future__ import annotations
 
@@ -65,7 +65,8 @@ def run_save_ref(ref_path: Path, n_tok: int) -> None:
         "fast_verify": False,
         "collect_logprobs": True,
     })
-    assert len(r["tokens"]) >= n_tok - 16, f"Generated only {len(r['tokens'])} tokens (EOS too early?)"
+    if len(r["tokens"]) != n_tok:
+        raise ValueError(f"Reference needs {n_tok} tokens, received {len(r['tokens'])}")
     ref_path.write_text(json.dumps({
         "prompt": REF_PROMPT,
         "tokens": r["tokens"],
@@ -84,15 +85,18 @@ def run_verify_logprobs(
     max_mean_diff: float,
     min_top1: float,
     logprob_conc: int = 5,
+    max_p95_diff: float = 0.220,
+    max_ppl_delta: float = 0.0105,
 ) -> Dict[str, Any]:
     ref = json.loads(ref_path.read_text())
     ref_toks = ref["tokens"]
     ref_lps = ref["token_logprobs"]
     ref_top1 = ref["top1_tokens"]
     n = len(ref_toks)
+    wire_mode = post("/config", {})["wire_mode"] if wire_int8 else "bf16"
     print(
         f"\n=== TEACHER-FORCED {n}-TOKEN LOGPROB DIFF "
-        f"(wire={'int8' if wire_int8 else 'bf16'}, K={draft_k}, conc={logprob_conc}) ===",
+        f"(wire={wire_mode}, K={draft_k}, conc={logprob_conc}) ===",
         flush=True,
     )
 
@@ -131,7 +135,12 @@ def run_verify_logprobs(
 
     cand_lps = r["token_logprobs"]
     cand_top1 = r["top1_tokens"]
-    assert len(cand_lps) == n, f"Expected {n} logprobs, got {len(cand_lps)}"
+    if not n or r["tokens"] != ref_toks or any(
+        len(values) != n for values in (ref_lps, ref_top1, cand_lps, cand_top1)
+    ):
+        raise ValueError("Quality comparison requires aligned tokens, logprobs and top-1 predictions")
+    if not all(math.isfinite(lp) for values in (ref_lps, cand_lps) for lp in values):
+        raise ValueError("Quality comparison requires finite logprobs")
     diffs = [abs(a - b) for a, b in zip(ref_lps, cand_lps)]
     mean_d = statistics.mean(diffs)
     p95_d = pct(diffs, 95)
@@ -144,9 +153,13 @@ def run_verify_logprobs(
         f"top1_agree={top1_eq:.2f}% | ppl={ref_ppl:.4f} -> {cand_ppl:.4f} ({cand_ppl-ref_ppl:+.4f})",
         flush=True,
     )
-    ok = (mean_d <= max_mean_diff) and (top1_eq >= min_top1)
-    print(f"  [{'PASS' if ok else 'FAIL'}] limits: mean_abs_lp_diff <= {max_mean_diff}, top1_agree >= {min_top1}%", flush=True)
-    return {"ok": ok, "n": n, "mean_abs_lp_diff": mean_d, "p95": p95_d, "max": max_d, "top1_agree_pct": top1_eq, "ref_ppl": ref_ppl, "cand_ppl": cand_ppl}
+    ppl_delta = cand_ppl - ref_ppl
+    ok = (
+        mean_d <= max_mean_diff and p95_d <= max_p95_diff
+        and top1_eq >= min_top1 and ppl_delta <= max_ppl_delta
+    )
+    print(f"  [{'PASS' if ok else 'FAIL'}] limits: mean_abs_lp_diff <= {max_mean_diff}, p95 <= {max_p95_diff}, top1_agree >= {min_top1}%, PPL delta <= {max_ppl_delta}", flush=True)
+    return {"ok": ok, "n": n, "wire": wire_mode, "ppl_delta": ppl_delta, "mean_abs_lp_diff": mean_d, "p95": p95_d, "max": max_d, "top1_agree_pct": top1_eq, "ref_ppl": ref_ppl, "cand_ppl": cand_ppl}
 
 
 def make_padded_prompt(base_prompt: str, idx: int, target_tokens: int) -> str:
@@ -172,6 +185,8 @@ def make_padded_prompt(base_prompt: str, idx: int, target_tokens: int) -> str:
 
 
 def run_sustained_conc(n: int, max_tokens: int, draft_k: int, wire_int8: bool, prompt_tokens: int = 0) -> Dict[str, Any]:
+    wire_mode = post("/config", {})["wire_mode"] if wire_int8 else "bf16"
+
     def call_one(i: int):
         prompt = make_padded_prompt(CONC_1024_PROMPTS[i % len(CONC_1024_PROMPTS)], i, prompt_tokens)
         ts0 = time.perf_counter()
@@ -225,7 +240,7 @@ def run_sustained_conc(n: int, max_tokens: int, draft_k: int, wire_int8: bool, p
     tpr = statistics.mean(r["tokens_per_round"] for r in res)
     acc = statistics.mean(r["mtp_accept_rate"] for r in res) * 100.0
     print(
-        f"  [conc={n:2d} ptok~{avg_ptok:5.0f} gen={max_tokens} K={draft_k} {'int8' if wire_int8 else 'bf16'}] "
+        f"  [conc={n:2d} ptok~{avg_ptok:5.0f} gen={max_tokens} K={draft_k} {wire_mode}] "
         f"wall={wall_tps:5.2f} tok/s | true_cwin={cwin_tps:5.2f} tok/s ({emitted_in_win} tok / {cwin_s:5.1f}s) | "
         f"sum_dec={sum_dec:5.2f} | tok/r={tpr:.2f} acc={acc:.1f}% | "
         f"TTFT p50={pct(ttfts,50):5.0f}ms p95={pct(ttfts,95):5.0f}ms | "
@@ -235,7 +250,7 @@ def run_sustained_conc(n: int, max_tokens: int, draft_k: int, wire_int8: bool, p
     )
     return {
         "conc": n, "avg_prompt_tokens": avg_ptok, "max_tokens": max_tokens, "draft_k": draft_k,
-        "wire": "int8" if wire_int8 else "bf16", "total_tokens": tot_tok, "wall_s": wall,
+        "wire": wire_mode, "total_tokens": tot_tok, "wall_s": wall,
         "wall_tps": wall_tps, "true_cwin_tps": cwin_tps, "true_cwin_tokens": emitted_in_win,
         "true_cwin_s": cwin_s, "sum_dec_tps": sum_dec, "tok_per_round": tpr, "acc_pct": acc,
         "ttft_p50_ms": pct(ttfts, 50), "ttft_p95_ms": pct(ttfts, 95),
@@ -257,8 +272,10 @@ def main() -> None:
     ap.add_argument("--skip-logprob", action="store_true")
     ap.add_argument("--draft-k", type=int, default=0)
     ap.add_argument("--wire-int8", action="store_true")
-    ap.add_argument("--max-mean-lp-diff", type=float, default=0.05)
-    ap.add_argument("--min-top1-pct", type=float, default=97.0)
+    ap.add_argument("--max-mean-lp-diff", type=float, default=0.0368)
+    ap.add_argument("--min-top1-pct", type=float, default=97.46)
+    ap.add_argument("--max-p95-lp-diff", type=float, default=0.220)
+    ap.add_argument("--max-ppl-delta", type=float, default=0.0105)
     ap.add_argument("--min-tps", type=float, default=0.0)
     ap.add_argument("--out-json", type=str, default="/tmp/qwen4_final_1024.json")
     args = ap.parse_args()
@@ -272,7 +289,8 @@ def main() -> None:
     lp_res = None
     if not args.skip_logprob:
         lp_res = run_verify_logprobs(
-            ref_p, args.wire_int8, 0, args.max_mean_lp_diff, args.min_top1_pct, args.logprob_conc
+            ref_p, args.wire_int8, 0, args.max_mean_lp_diff, args.min_top1_pct, args.logprob_conc,
+            args.max_p95_lp_diff, args.max_ppl_delta,
         )
     conc_res = []
     tps_ok = True
