@@ -1,0 +1,15 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+vendor/
+weights/
+shards/
+hf-raw/
+pids/
+logs/
+cluster.env
+active_topology
+last_start_args
+*.log
+*.safetensors
