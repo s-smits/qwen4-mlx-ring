@@ -223,6 +223,8 @@ class LiveGridApp:
         if "hit_rate" in (ple := h.get("ple_cache_stats") or {}): parts.append(f"PLE {ple['hit_rate']*100:.1f}%")
         if rss := (h.get("rank_peak_rss_gb") or {}):
             parts.append(f"RSS {rss.get('r0',0):.1f}/{rss.get('r1',0):.1f}/{rss.get('r2',0):.1f}/{rss.get('r3',0):.1f}G")
+        if sw := (h.get("rank_swap_used_mb") or {}):
+            parts.append(f"SW8G {sw.get('r2',0):.0f}/{sw.get('r3',0):.0f}M")
         parts.append("Ctrl-b d")
         plain_hdr = (" " + " | ".join(parts) + " ")[:cols].ljust(cols)
         badge = "LIVE" if conn else "RECONNECTING"
