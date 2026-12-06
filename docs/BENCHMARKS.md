@@ -61,7 +61,7 @@ On 2.4 GHz `20 MHz` Wi-Fi (`~30 Mbps` / `3.7 MB/s` real TCP), `pure_wire` sits a
 | `4,087` (prior `wht5`, `10/14/8/8`) | `256` | `46.30 tok/s` | GPU sum `180.6 ms`, `net = 170.3 ms` |
 | `16,770` (prior `wht5`, `10/14/8/8`) | `256` | `42.47 tok/s` | `+1.5 ms` GPU vs `4.1k` (flat `O(1)`) |
 | **`63,757`** (`conc=8`, `518,248` active tokens) | **`1,024`** | **`42.83 tok/s`** | Flat vs `16.8k`; swap delta `+137 / +141 MiB` on 8 GB nodes; prefill `75.9 min` |
-| **`126,991`** (`conc=4`, `512,060` active tokens, `wht665`, `10/14/8/8`) | **`1,024`** | **`26.38 tok/s`** (sum dec) | `4/4` complete, zero OOM/stalls; `agg_prefill = 126.02 tok/s` (`67.2 min`), `78.98%` MTP accept, `peak RSS 3.60 / 3.80 GiB` on 8 GB nodes |
+| **`126,991`** (`conc=4`, `512,060` active tokens, `wht665`, `10/14/8/8`) | **`1,024`** | **`26.38 tok/s`** (`sum_decode_tps`, not shared CWin) | `4/4` complete, zero OOM/stalls; `agg_prefill = 126.02 tok/s` (`67.2 min`), `78.98%` MTP accept, `peak RSS 3.60 / 3.80 GiB` on 8 GB nodes. **Caveats:** kernel `iogpu.wired_limit_mb` was raised mid-soak (`5632/0 → 6144/14336 MiB`), post-soak swap (`1,675 / 1,013 MiB` total) had no pre-soak baseline delta, and shared common-window (`true_cwin_tps`) was added to `bench_4x127k_1k.py` afterwards. |
 
 Live `K=1` speculative verification parity (`--verify-k1`, `n=128`, exercising both accepted bonus-row logits and rejected rollback paths against teacher-forced `K=0` on the same generated sequence):
 - **Raw `bf16` wire (`wire_int8=False`):** `accept = 92.4%`, **`mean |Δlp| = 0.01085 nats`**, **`top-1 = 99.22%`** (`127/128`, **PASS**).

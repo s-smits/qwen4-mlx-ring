@@ -174,6 +174,18 @@ def main() -> None:
     tot_ptok = sum(r["prompt_tokens"] for r in results)
     tot_gen = sum(r["generated_tokens"] for r in results)
     sum_dec_tps = sum(r["tok_per_sec"] for r in results)
+    all_ts = [r.get("token_emit_ts") or [] for r in results]
+    if all(len(ts) >= 2 for ts in all_ts):
+        ws = max(ts[0] for ts in all_ts)
+        we = min(ts[-1] for ts in all_ts)
+        if we > ws:
+            cwin_toks = sum(1 for ts in all_ts for t in ts if ws < t <= we)
+            cwin_s = we - ws
+            cwin_tps = cwin_toks / cwin_s
+        else:
+            cwin_toks, cwin_s, cwin_tps = 0, 0.0, 0.0
+    else:
+        cwin_toks, cwin_s, cwin_tps = 0, 0.0, 0.0
     needle_hits = sum(1 for r in results if r["needle_hit"])
     avg_k = lambda k: sum(r[k] for r in results) / len(results)
     summary = {
@@ -183,6 +195,9 @@ def main() -> None:
         "total_prompt_tokens": tot_ptok,
         "total_generated_tokens": tot_gen,
         "agg_prefill_tps": round(tot_ptok / max(1e-3, max(r["prefill_ms"] for r in results) / 1000.0), 2),
+        "true_cwin_tps": round(cwin_tps, 2),
+        "true_cwin_tokens": cwin_toks,
+        "true_cwin_s": round(cwin_s, 2),
         "sum_decode_tps": round(sum_dec_tps, 2),
         "needle_hits": f"{needle_hits}/{len(results)}",
         "avg_r0_ms": round(avg_k("avg_r0_gpu_ms"), 2),
