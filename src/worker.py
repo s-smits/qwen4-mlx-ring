@@ -220,7 +220,7 @@ def run_worker(
     try:
         total_ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         low_ram = total_ram <= 9 * (1024**3)
-        cache_cap = (128 if low_ram else 512) * 1024 * 1024
+        cache_cap = (64 if low_ram else 512) * 1024 * 1024
         mx.set_cache_limit(cache_cap)
         os_reserve_mb = int(os.environ.get("QWEN4_OS_RESERVE_MB", "2048") or "2048")
         wired_cap = max(2048 * 1024 * 1024, total_ram - os_reserve_mb * 1024 * 1024)

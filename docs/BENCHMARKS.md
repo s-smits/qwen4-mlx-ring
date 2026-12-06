@@ -83,6 +83,7 @@ Every 8 GB survival gate runs `benchmarks/bench_8gb_soak.py` directly on an 8 GB
 
 | Node & Config | Workload | Active Tokens | Peak MLX Memory | Swap Delta | Verdict |
 | --- | --- | ---: | ---: | ---: | --- |
+| Rank 3 (`K8/V4`, 9L / 2 QSA, pre-growth flush + `64 MiB` cache) | `4 × 128 Ki` (`129k→131k` growth + `B=2, L=2`) | `524,288` | `5.73 GiB` | `+0.0 MiB` | **PASS** |
 | Rank 2 (`kv4`, 8L / 2 QSA) | `8 × 64k` | `524,288` | `5.41 GiB` | `+83 MiB` | **PASS** |
 | Rank 2 (`kv4`, 8L / 2 QSA) | `2 × 128k` | `262,144` | `4.65 GiB` | `+83 MiB` | **PASS** |
 | Rank 3 (`kv8`, 8L / 2 QSA) | `8 × 64k` | `524,288` | `5.94 GiB` | `+0 MiB` | **PASS** |
@@ -101,6 +102,9 @@ Every 8 GB survival gate runs `benchmarks/bench_8gb_soak.py` directly on an 8 GB
 | Fixed `K=2` / `K=3` & EcoSpec dynamic `K=2` | `-6.2` to `-19.1 tok/s` | Acceptance dropped (`83% → 60%`) and inflated ring queue latency |
 | `optimistic_mtp=true` | `-2.08 tok/s` (`+12.6 ms` serialized R0) | Serialized coda + MTP on Rank 0 |
 | `uint4` Zinc GU / 4-row DOWN Metal variants | Regressed kernel latency | Apple7 (M1) register spill |
+| `R2=Q4, R3=Q4` (`kv=8,8,4,4`) on `10/12/9/9` | `mean |Δlp| = 0.03749`, `p95 = 0.23577`, `top-1 = 97.07%`, `ΔPPL = +0.0140` | Missed all 4 strict 1,024-tok quality limits (`R3=K8/V4` passes all 4) |
+| Expert-deduplicated Zinc MoE (`GU+DOWN` dedup) on M1 Air | `1.00×` (`U=12..16/32`), `0.92×` (`U=24/32`), `0.81×` (`U=32/32`) | Won `1.07–1.35×` on M3 Pro, but `16 KB` `x_sh` + extra launches hurt Apple7 M1 occupancy |
+| 3-bit `draft_lm_head` on M1 Air (`T=2`) | `7.436 ms` vs `6.515 ms` (4-bit) | `+0.92 ms` ALU unpack overhead on Apple7 M1 despite `-60 MiB` weight size |
 | Active `ifconfig awdl0 down` 1-second loop | `-7.29 tok/s` (`+38 ms` net) | Fights macOS `airportd`; passive preference disable won `+23.5 tok/s` |
 
 ## 6. Reproducing the Benchmarks

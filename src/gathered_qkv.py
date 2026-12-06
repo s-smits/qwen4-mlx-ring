@@ -40,12 +40,18 @@ class AsymmetricQSAQuantizedKVCache(QSAQuantizedKVCache):
                 )
 
             if self.keys is not None:
+                # Decouple KV reallocation from QSA/MoE prefill workspace on 8 GB nodes:
+                # flush allocator cache, grow & eval KV immediately so the old slab frees
+                # before indexer growth and attention/MoE allocate.
+                mx.clear_cache()
                 if prev % self.step != 0:
                     self.keys, self.values = tree_map(lambda x: x[..., :prev, :], (self.keys, self.values))
                 self.keys, self.values = tree_map(
                     lambda x: mx.concatenate([x, mx.zeros((*shape, x.shape[-1]), dtype=x.dtype)], axis=-2),
                     (self.keys, self.values),
                 )
+                mx.eval(*self.keys, *self.values)
+                mx.clear_cache()
             else:
                 self.keys, self.values = _init(k_dim, self.k_bits), _init(v_dim, self.v_bits)
 

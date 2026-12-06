@@ -587,6 +587,8 @@ class Qwen4StageModel(nn.Module):
             h, write = (out[0], out[1:]) if do_defer else (out, None)
             if h.shape[1] >= 64:
                 mx.eval(h, *write) if write is not None else mx.eval(h)
+                if not layer.is_linear:
+                    mx.clear_cache()
             elif h.shape[1] <= 8 and _ASYNC_EVAL_STRIDE > 0 and ((i + 1) % _ASYNC_EVAL_STRIDE == 0) and i < last_i:
                 mx.async_eval(h, *write) if write is not None else mx.async_eval(h)
         return h, write
