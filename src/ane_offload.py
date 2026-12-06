@@ -1,21 +1,24 @@
-"""Apple Neural Engine (ANE) prefill projection offload for Qwen4-35B-A3B.
+"""Apple Neural Engine (ANE) prefill & decode offload for Qwen4-35B-A3B.
 
-Offloads SRAM-resident layer input projections during prefill while overlapping GPU compute:
+Prefill (`L >= 256`, SRAM-resident <= 32 MiB `S=256` FP16 MIL graphs across all 40 layers):
   - GDN layers: ANE computes `in_proj_qkv` (2048 -> 8192, 32 MiB) asynchronously in parallel
     with MLX GPU computing `in_proj_z + in_proj_b + in_proj_a` (2048 -> 4160).
-  - QSA layers: ANE computes fused `q_proj + k_proj + v_proj + index_qk_proj` (2048 -> 9856).
-  - Eliminates the redundant end-of-layer `mx.eval` when ANE is active so each layer keeps a
-    single GPU sync boundary (matching the GPU-only baseline's Metal command-buffer cadence).
+  - QSA layers: ANE computes `q_proj` (2048 -> 8192, 32 MiB) asynchronously in parallel with
+    MLX GPU computing `k_proj + v_proj + index_qk_proj` (2048 -> 1664).
+  - MoE MLP (all layers): ANE computes fused `sigmoid(shared_expert_gate(x)) * shared_expert(x)`
+    (6 MiB FP16) asynchronously in parallel with MLX GPU computing the 256-expert routed MoE.
+  - Decode (`T < 256`) stays 100% on Metal GPU (Zinc MoE / fused command buffers) with zero
+    mid-layer sync overhead.
 
 Environment controls:
-  - QWEN4_ANE: "auto" (default: enabled on all Apple Silicon nodes; R0 min_tokens=128,
-               R1/R2/R3 min_tokens=256 — adds only ~75 MiB RSS on 8 GB nodes),
+  - QWEN4_ANE: "auto" (default: enabled on all Apple Silicon nodes, `min_tokens=256`, +0-3 MiB RSS),
                "1"/"all", or "0"/"off" (disable).
-  - QWEN4_ANE_MIN_TOKENS: minimum prefill chunk length to dispatch to ANE (default 128 on
-                          Rank 0 where L=128 won 5/5 paired trials; 256 on other ranks).
-  - QWEN4_ANE_DECODE: "auto" (default: compiles Rank-0 4-bit LUT4+scale draft_lm_head on
-                      >=12 GiB nodes; auto-engages cross-micro-batch overlap with 10L coda
-                      on macOS 27+ fast single-conv OR low-latency Ethernet <35 ms),
+  - QWEN4_ANE_MIN_TOKENS: minimum prefill chunk length to dispatch to ANE (default 256 on all ranks;
+                          L=128 stays on Metal GPU where it is ~22-24 ms faster).
+  - QWEN4_ANE_DECODE: "auto" (default: compiles Rank-0 full-248,320-vocab 4-bit LUT4+scale
+                      draft_lm_head on >=12 GiB nodes; auto-engages cross-micro-batch overlap
+                      with 10L coda on macOS 27+ fast single-conv, low-latency Ethernet <35 ms,
+                      or saturated pipelines >=5 slots / r0_q >= 45 ms),
                       "1"/"force" (always overlap when queued), or "0"/"off" (disable).
 """
 from __future__ import annotations
@@ -41,6 +44,12 @@ def _load_ane_lib() -> Optional[ctypes.CDLL]:
         lib.ane_init.restype = ctypes.c_int
         lib.ane_build_linear.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         lib.ane_build_linear.restype = ctypes.c_void_p
+        if hasattr(lib, "ane_build_shared_expert"):
+            lib.ane_build_shared_expert.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            lib.ane_build_shared_expert.restype = ctypes.c_void_p
         lib.ane_eval_bf16_sync.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
         lib.ane_eval_bf16_sync.restype = ctypes.c_int
         lib.ane_eval_bf16_async.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
@@ -79,8 +88,34 @@ def _dequant_fused_f16(fused_tuple: tuple) -> np.ndarray:
     return np.asarray(w16, dtype=np.float16).copy()
 
 
+def _dequant_linear_f16(mod: Any) -> np.ndarray:
+    if hasattr(mod, "scales"):
+        wf = mx.dequantize(
+            mod.weight, mod.scales, getattr(mod, "biases", None),
+            group_size=mod.group_size, bits=mod.bits, mode=getattr(mod, "mode", "affine"),
+        )
+    else:
+        wf = mod.weight
+    w16 = mx.contiguous(wf.astype(mx.float16))
+    mx.eval(w16)
+    return np.asarray(w16, dtype=np.float16).copy()
+
+
+def _make_routed_only_mlp(raw_mlp: Any):
+    def _routed(x: mx.array) -> mx.array:
+        gates = mx.softmax(raw_mlp.gate(x), axis=-1, precise=True)
+        k = raw_mlp.top_k
+        inds = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
+        scores = mx.take_along_axis(gates, inds, axis=-1)
+        if raw_mlp.norm_topk_prob:
+            scores = scores / mx.sum(scores, axis=-1, keepdims=True)
+        y = raw_mlp.switch_mlp(x, inds)
+        return (y * scores[..., None]).sum(axis=-2).astype(x.dtype)
+    return mx.compile(_routed)
+
+
 class AneStageOffload:
-    """Manages compiled S=256 ANE linear kernels for a single Qwen4StageModel rank."""
+    """Manages compiled S=256 ANE prefill kernels (GDN qkv, QSA q_proj, fused SharedExpert)."""
 
     def __init__(self, rank: int, min_tokens: int, lib: ctypes.CDLL) -> None:
         self.rank = int(rank)
@@ -89,6 +124,7 @@ class AneStageOffload:
         self._handles: List[int] = []
         self._buffers: List[np.ndarray] = []
         self.calls = 0
+        self.se_kernels = 0
         self.compile_s = 0.0
         self.enabled = False
         atexit.register(self.close)
@@ -96,136 +132,171 @@ class AneStageOffload:
     def active_for_seq(self, batch: int, seq_len: int) -> bool:
         return self.enabled and batch == 1 and seq_len >= self.min_tokens and (seq_len & 7) == 0
 
+    def _mk_split_proj(
+        self, idx: int, handle: int, buf: np.ndarray, qdim: int, sp: List[int],
+        gpu_tail: tuple, box: Dict[str, Any], orig: Any,
+    ):
+        eng = self
+
+        class _AneSplitProjProxy:
+            _ane_active = staticmethod(eng.active_for_seq)
+
+            def __call__(self_p, x: mx.array) -> mx.array:
+                B, T = int(x.shape[0]), int(x.shape[1])
+                if eng.active_for_seq(B, T) and x.dtype == mx.bfloat16:
+                    if box["x"] is not x:
+                        xc = mx.contiguous(x)
+                        mx.eval(xc)
+                        xu = np.asarray(xc.view(mx.uint16)).reshape(T, 2048)
+                        if T <= 256:
+                            eng._lib.ane_eval_bf16_async(handle, xu.ctypes.data, buf.ctypes.data, T)
+                            tail = mx.quantized_matmul(
+                                xc, gpu_tail[0], gpu_tail[1], gpu_tail[2],
+                                transpose=True, group_size=gpu_tail[3], bits=gpu_tail[4], mode=gpu_tail[5],
+                            )
+                            mx.async_eval(tail)
+                            if eng._lib.ane_wait(handle) != 0:
+                                return orig(x)
+                            head_out = mx.array(buf[:T].copy(), dtype=mx.uint16).view(mx.bfloat16).reshape(1, T, qdim)
+                        else:
+                            s0 = np.ascontiguousarray(xu[:256])
+                            eng._lib.ane_eval_bf16_async(handle, s0.ctypes.data, buf.ctypes.data, 256)
+                            tail = mx.quantized_matmul(
+                                xc, gpu_tail[0], gpu_tail[1], gpu_tail[2],
+                                transpose=True, group_size=gpu_tail[3], bits=gpu_tail[4], mode=gpu_tail[5],
+                            )
+                            mx.async_eval(tail)
+                            if eng._lib.ane_wait(handle) != 0:
+                                return orig(x)
+                            chunks_q = [mx.array(buf.copy(), dtype=mx.uint16).view(mx.bfloat16).reshape(1, 256, qdim)]
+                            for off in range(256, T, 256):
+                                n = min(256, T - off)
+                                sn = np.ascontiguousarray(xu[off : off + n])
+                                if eng._lib.ane_eval_bf16_sync(handle, sn.ctypes.data, buf.ctypes.data, n) != 0:
+                                    return orig(x)
+                                chunks_q.append(mx.array(buf[:n].copy(), dtype=mx.uint16).view(mx.bfloat16).reshape(1, n, qdim))
+                            head_out = mx.concatenate(chunks_q, axis=1)
+                        eng.calls += 1
+                        s1_i, s2_i = sp[1] - sp[0], sp[2] - sp[0]
+                        box["x"] = x
+                        box["parts"] = (head_out, tail[..., :s1_i], tail[..., s1_i:s2_i], tail[..., s2_i:])
+                        box["rem"] = 4
+                    out = box["parts"][idx]
+                    box["rem"] -= 1
+                    if box["rem"] <= 0:
+                        box["x"] = None
+                        box["parts"] = None
+                    return out
+                return orig(x)
+
+        return _AneSplitProjProxy()
+
     def attach_layers(self, layers: List[Any]) -> int:
         t0 = time.perf_counter()
         n_attached = 0
+        has_se_api = hasattr(self._lib, "ane_build_shared_expert")
         for layer in layers:
             if layer.is_linear:
                 gdn = layer["linear_attn"]
                 fq4 = getattr(gdn, "_fused_qkvzba", None)
-                if fq4 is None:
-                    continue
-                wq = _dequant_fused_f16(fq4)
-                sp = fq4[3]
-                qdim = int(sp[0])
-                w_part = np.ascontiguousarray(wq[:qdim])
-                h = self._lib.ane_build_linear(2048, qdim, 256, w_part.ctypes.data)
-                if not h:
-                    continue
-                self._handles.append(h)
-                w_c, s_c, b_c, _, gs, bits, mode = fq4
-                gz = (w_c[qdim:], s_c[qdim:], b_c[qdim:] if b_c is not None else None, gs, bits, mode)
-                b0 = np.empty((256, qdim), dtype=np.uint16)
-                self._buffers.append(b0)
-                box: Dict[str, Any] = {"id": None, "parts": None}
-                eng = self
-
-                def _mk_gdn(_idx: int, _h: int, _b0: np.ndarray, _qd: int, _sp: List[int], _gz: tuple, _bx: Dict[str, Any], _orig: Any):
-                    class _AneGDNProxy:
-                        def __call__(self_p, x: mx.array) -> mx.array:
-                            B, T = int(x.shape[0]), int(x.shape[1])
-                            if eng.active_for_seq(B, T) and x.dtype == mx.bfloat16:
-                                if _bx["id"] != id(x):
-                                    xc = mx.contiguous(x)
-                                    mx.eval(xc)
-                                    xu = np.asarray(xc.view(mx.uint16)).reshape(T, 2048)
-                                    if T <= 256:
-                                        eng._lib.ane_eval_bf16_async(_h, xu.ctypes.data, _b0.ctypes.data, T)
-                                        zba = mx.quantized_matmul(
-                                            xc, _gz[0], _gz[1], _gz[2],
-                                            transpose=True, group_size=_gz[3], bits=_gz[4], mode=_gz[5],
-                                        )
-                                        mx.async_eval(zba)
-                                        if eng._lib.ane_wait(_h) != 0:
-                                            return _orig(x)
-                                        qkv = mx.array(_b0[:T], dtype=mx.uint16).view(mx.bfloat16).reshape(1, T, _qd)
-                                    else:
-                                        s0 = np.ascontiguousarray(xu[:256])
-                                        eng._lib.ane_eval_bf16_async(_h, s0.ctypes.data, _b0.ctypes.data, 256)
-                                        zba = mx.quantized_matmul(
-                                            xc, _gz[0], _gz[1], _gz[2],
-                                            transpose=True, group_size=_gz[3], bits=_gz[4], mode=_gz[5],
-                                        )
-                                        mx.async_eval(zba)
-                                        if eng._lib.ane_wait(_h) != 0:
-                                            return _orig(x)
-                                        chunks_q = [mx.array(_b0.copy(), dtype=mx.uint16).view(mx.bfloat16).reshape(1, 256, _qd)]
-                                        for off in range(256, T, 256):
-                                            n = min(256, T - off)
-                                            sn = np.ascontiguousarray(xu[off : off + n])
-                                            if eng._lib.ane_eval_bf16_sync(_h, sn.ctypes.data, _b0.ctypes.data, n) != 0:
-                                                return _orig(x)
-                                            chunks_q.append(mx.array(_b0[:n].copy(), dtype=mx.uint16).view(mx.bfloat16).reshape(1, n, _qd))
-                                        qkv = mx.concatenate(chunks_q, axis=1)
-                                    eng.calls += 1
-                                    s1_i, s2_i = _sp[1] - _sp[0], _sp[2] - _sp[0]
-                                    _bx["id"] = id(x)
-                                    _bx["parts"] = (qkv, zba[..., :s1_i], zba[..., s1_i:s2_i], zba[..., s2_i:])
-                                return _bx["parts"][_idx]
-                            return _orig(x)
-                    return _AneGDNProxy()
-
-                gdn.in_proj_qkv = _mk_gdn(0, h, b0, qdim, sp, gz, box, gdn.in_proj_qkv)
-                gdn.in_proj_z = _mk_gdn(1, h, b0, qdim, sp, gz, box, gdn.in_proj_z)
-                gdn.in_proj_b = _mk_gdn(2, h, b0, qdim, sp, gz, box, gdn.in_proj_b)
-                gdn.in_proj_a = _mk_gdn(3, h, b0, qdim, sp, gz, box, gdn.in_proj_a)
-                n_attached += 1
+                if fq4 is not None:
+                    wq = _dequant_fused_f16(fq4)
+                    sp = fq4[3]
+                    qdim = int(sp[0])
+                    w_part = np.ascontiguousarray(wq[:qdim])
+                    h = self._lib.ane_build_linear(2048, qdim, 256, w_part.ctypes.data)
+                    if h:
+                        self._handles.append(h)
+                        w_c, s_c, b_c, _, gs, bits, mode = fq4
+                        gz = (w_c[qdim:], s_c[qdim:], b_c[qdim:] if b_c is not None else None, gs, bits, mode)
+                        b0 = np.empty((256, qdim), dtype=np.uint16)
+                        self._buffers.append(b0)
+                        box: Dict[str, Any] = {"x": None, "parts": None, "rem": 0}
+                        gdn.in_proj_qkv = self._mk_split_proj(0, h, b0, qdim, sp, gz, box, gdn.in_proj_qkv)
+                        gdn.in_proj_z = self._mk_split_proj(1, h, b0, qdim, sp, gz, box, gdn.in_proj_z)
+                        gdn.in_proj_b = self._mk_split_proj(2, h, b0, qdim, sp, gz, box, gdn.in_proj_b)
+                        gdn.in_proj_a = self._mk_split_proj(3, h, b0, qdim, sp, gz, box, gdn.in_proj_a)
+                        n_attached += 1
             elif "self_attn" in layer:
                 qsa = getattr(layer["self_attn"], "_attn", layer["self_attn"])
                 fq4 = getattr(qsa, "_fused_qkvi", None)
-                if fq4 is None:
-                    continue
-                wq = _dequant_fused_f16(fq4)
-                sp = fq4[3]
-                adim = int(wq.shape[0])
-                h = self._lib.ane_build_linear(2048, adim, 256, wq.ctypes.data)
-                if not h:
-                    continue
-                self._handles.append(h)
-                b0 = np.empty((256, adim), dtype=np.uint16)
-                self._buffers.append(b0)
-                box_q: Dict[str, Any] = {"id": None, "parts": None}
-                eng = self
+                if fq4 is not None:
+                    wq = _dequant_fused_f16(fq4)
+                    sp = fq4[3]
+                    qdim = int(sp[0])
+                    w_part = np.ascontiguousarray(wq[:qdim])
+                    h = self._lib.ane_build_linear(2048, qdim, 256, w_part.ctypes.data)
+                    if h:
+                        self._handles.append(h)
+                        w_c, s_c, b_c, _, gs, bits, mode = fq4
+                        gkvi = (w_c[qdim:], s_c[qdim:], b_c[qdim:] if b_c is not None else None, gs, bits, mode)
+                        b0 = np.empty((256, qdim), dtype=np.uint16)
+                        self._buffers.append(b0)
+                        box_q: Dict[str, Any] = {"x": None, "parts": None, "rem": 0}
+                        qsa.q_proj = self._mk_split_proj(0, h, b0, qdim, sp, gkvi, box_q, qsa.q_proj)
+                        qsa.k_proj = self._mk_split_proj(1, h, b0, qdim, sp, gkvi, box_q, qsa.k_proj)
+                        qsa.v_proj = self._mk_split_proj(2, h, b0, qdim, sp, gkvi, box_q, qsa.v_proj)
+                        qsa.indexer.index_qk_proj = self._mk_split_proj(3, h, b0, qdim, sp, gkvi, box_q, qsa.indexer.index_qk_proj)
+                        n_attached += 1
 
-                def _mk_qsa(_idx: int, _h: int, _b0: np.ndarray, _ad: int, _sp: List[int], _bx: Dict[str, Any], _orig: Any):
-                    class _AneQSAProxy:
-                        def __call__(self_p, x: mx.array) -> mx.array:
+            raw_mlp = getattr(layer, "_raw_mlp", None)
+            if raw_mlp is None and "mlp" in layer and hasattr(layer["mlp"], "shared_expert"):
+                raw_mlp = layer["mlp"]
+            if has_se_api and raw_mlp is not None and hasattr(raw_mlp, "shared_expert") and hasattr(raw_mlp, "shared_expert_gate"):
+                se = raw_mlp.shared_expert
+                wg = _dequant_linear_f16(se.gate_proj)
+                wu = _dequant_linear_f16(se.up_proj)
+                wd = _dequant_linear_f16(se.down_proj)
+                ws = _dequant_linear_f16(raw_mlp.shared_expert_gate)
+                cin_se, ch_se = int(wg.shape[1]), int(wg.shape[0])
+                h_se = self._lib.ane_build_shared_expert(
+                    cin_se, ch_se, 256, wg.ctypes.data, wu.ctypes.data, wd.ctypes.data, ws.ctypes.data,
+                )
+                if h_se:
+                    self._handles.append(h_se)
+                    b_se = np.empty((256, cin_se), dtype=np.uint16)
+                    self._buffers.append(b_se)
+                    orig_mlp = layer["mlp"]
+                    routed_fn = _make_routed_only_mlp(raw_mlp)
+                    eng = self
+
+                    def _mk_se_mlp(_h: int, _b: np.ndarray, _c: int, _rf: Any, _orig: Any):
+                        def _fn(x: mx.array) -> mx.array:
                             B, T = int(x.shape[0]), int(x.shape[1])
                             if eng.active_for_seq(B, T) and x.dtype == mx.bfloat16:
-                                if _bx["id"] != id(x):
-                                    xc = mx.contiguous(x)
-                                    mx.eval(xc)
-                                    xu = np.asarray(xc.view(mx.uint16)).reshape(T, 2048)
-                                    if T <= 256:
-                                        if eng._lib.ane_eval_bf16_sync(_h, xu.ctypes.data, _b0.ctypes.data, T) != 0:
+                                xc = mx.contiguous(x)
+                                mx.eval(xc)
+                                xu = np.asarray(xc.view(mx.uint16)).reshape(T, _c)
+                                if T <= 256:
+                                    eng._lib.ane_eval_bf16_async(_h, xu.ctypes.data, _b.ctypes.data, T)
+                                    rout = _rf(xc)
+                                    mx.async_eval(rout)
+                                    if eng._lib.ane_wait(_h) != 0:
+                                        return _orig(x)
+                                    se_y = mx.array(_b[:T].copy(), dtype=mx.uint16).view(mx.bfloat16).reshape(1, T, _c)
+                                else:
+                                    s0 = np.ascontiguousarray(xu[:256])
+                                    eng._lib.ane_eval_bf16_async(_h, s0.ctypes.data, _b.ctypes.data, 256)
+                                    rout = _rf(xc)
+                                    mx.async_eval(rout)
+                                    if eng._lib.ane_wait(_h) != 0:
+                                        return _orig(x)
+                                    chunks = [mx.array(_b.copy(), dtype=mx.uint16).view(mx.bfloat16).reshape(1, 256, _c)]
+                                    for off in range(256, T, 256):
+                                        n = min(256, T - off)
+                                        sn = np.ascontiguousarray(xu[off : off + n])
+                                        if eng._lib.ane_eval_bf16_sync(_h, sn.ctypes.data, _b.ctypes.data, n) != 0:
                                             return _orig(x)
-                                        full = mx.array(_b0[:T], dtype=mx.uint16).view(mx.bfloat16).reshape(1, T, _ad)
-                                    else:
-                                        chunks_a = []
-                                        for off in range(0, T, 256):
-                                            n = min(256, T - off)
-                                            sn = np.ascontiguousarray(xu[off : off + n])
-                                            if eng._lib.ane_eval_bf16_sync(_h, sn.ctypes.data, _b0.ctypes.data, n) != 0:
-                                                return _orig(x)
-                                            chunks_a.append(mx.array(_b0[:n].copy(), dtype=mx.uint16).view(mx.bfloat16).reshape(1, n, _ad))
-                                        full = mx.concatenate(chunks_a, axis=1)
-                                    eng.calls += 1
-                                    _bx["id"] = id(x)
-                                    _bx["parts"] = (
-                                        full[..., : _sp[0]],
-                                        full[..., _sp[0] : _sp[1]],
-                                        full[..., _sp[1] : _sp[2]],
-                                        full[..., _sp[2] :],
-                                    )
-                                return _bx["parts"][_idx]
+                                        chunks.append(mx.array(_b[:n].copy(), dtype=mx.uint16).view(mx.bfloat16).reshape(1, n, _c))
+                                    se_y = mx.concatenate(chunks, axis=1)
+                                eng.calls += 1
+                                return rout + se_y
                             return _orig(x)
-                    return _AneQSAProxy()
+                        return _fn
 
-                qsa.q_proj = _mk_qsa(0, h, b0, adim, sp, box_q, qsa.q_proj)
-                qsa.k_proj = _mk_qsa(1, h, b0, adim, sp, box_q, qsa.k_proj)
-                qsa.v_proj = _mk_qsa(2, h, b0, adim, sp, box_q, qsa.v_proj)
-                qsa.indexer.index_qk_proj = _mk_qsa(3, h, b0, adim, sp, box_q, qsa.indexer.index_qk_proj)
-                n_attached += 1
+                    layer["mlp"] = _mk_se_mlp(h_se, b_se, cin_se, routed_fn, orig_mlp)
+                    self.se_kernels += 1
+                    n_attached += 1
 
         self.compile_s = time.perf_counter() - t0
         self.enabled = n_attached > 0
@@ -235,6 +306,7 @@ class AneStageOffload:
         return {
             "enabled": self.enabled,
             "kernels": len(self._handles),
+            "se_kernels": self.se_kernels,
             "min_tokens": self.min_tokens,
             "calls": self.calls,
             "compile_s": round(self.compile_s, 2),
@@ -262,7 +334,7 @@ def attach_ane_offload(model: Any) -> Optional[AneStageOffload]:
         return None
 
     rank = int(getattr(model, "rank", 0))
-    default_min = 128 if rank == 0 else 256
+    default_min = 256
     min_toks = int(os.environ.get("QWEN4_ANE_MIN_TOKENS", str(default_min)) or str(default_min))
     layers = model.coda_layers if rank == 0 else model.layers
     eng = AneStageOffload(rank, min_toks, lib)
@@ -270,7 +342,7 @@ def attach_ane_offload(model: Any) -> Optional[AneStageOffload]:
     if n <= 0:
         eng.close()
         return None
-    print(f"[rank{rank}] Enabled Apple Neural Engine offload ({n} S=256 kernels, min_tokens={min_toks}, compiled in {eng.compile_s:.2f}s)", flush=True)
+    print(f"[rank{rank}] Enabled Apple Neural Engine offload ({n} S=256 kernels [{eng.se_kernels} SE], min_tokens={min_toks}, compiled in {eng.compile_s:.2f}s)", flush=True)
     return eng
 
 

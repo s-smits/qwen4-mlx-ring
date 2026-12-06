@@ -704,7 +704,8 @@ def _gathered_qkv_forward(
     text_pos, rotary_pos = _split_text_mrope_positions(position_ids, batch, length, past_len)
     indexer = attn.indexer
     fq4 = getattr(attn, "_fused_qkvi", None)
-    if fq4 is not None:
+    ane_active_fn = getattr(attn.q_proj, "_ane_active", None)
+    if fq4 is not None and not (ane_active_fn is not None and ane_active_fn(batch, length)):
         w_c, s_c, b_c, sp, gs, bits, mode = fq4
         qkvi = mx.quantized_matmul(x, w_c, s_c, b_c, transpose=True, group_size=gs, bits=bits, mode=mode)
         q_raw, k_raw, v_raw = qkvi[..., : sp[0]], qkvi[..., sp[0] : sp[1]], qkvi[..., sp[1] : sp[2]]

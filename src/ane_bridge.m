@@ -173,6 +173,127 @@ void *ane_build_linear(int Cin, int Cout, int S, const uint16_t *w_f16) {
     }
 }
 
+void *ane_build_shared_expert(
+    int Cin, int Ch, int S,
+    const uint16_t *wg_f16, const uint16_t *wu_f16,
+    const uint16_t *wd_f16, const uint16_t *ws_f16
+) {
+    if (!ane_init() || !wg_f16 || !wu_f16 || !wd_f16 || !ws_f16 || Cin <= 0 || Ch <= 0 || S < 32 || (S & 31) != 0) {
+        return NULL;
+    }
+    @autoreleasepool {
+        size_t sz[4] = {
+            (size_t)Ch * (size_t)Cin * 2,
+            (size_t)Ch * (size_t)Cin * 2,
+            (size_t)Cin * (size_t)Ch * 2,
+            (size_t)1 * (size_t)Cin * 2,
+        };
+        const uint16_t *ptrs[4] = { wg_f16, wu_f16, wd_f16, ws_f16 };
+        uint64_t off[4];
+        size_t pos = 64;
+        for (int i = 0; i < 4; i++) {
+            off[i] = pos;
+            pos = ((pos + 64 + sz[i]) + 63) & ~(size_t)63;
+        }
+        uint8_t *buf = (uint8_t *)calloc(1, pos);
+        if (!buf) return NULL;
+        buf[0] = 1;
+        buf[4] = 2;
+        uint32_t magic = 0xDEADBEEF;
+        uint32_t dt = 2;
+        for (int i = 0; i < 4; i++) {
+            uint64_t n = sz[i], d = off[i] + 64;
+            memcpy(buf + off[i], &magic, 4);
+            memcpy(buf + off[i] + 4, &dt, 4);
+            memcpy(buf + off[i] + 8, &n, 8);
+            memcpy(buf + off[i] + 16, &d, 8);
+            memcpy(buf + d, ptrs[i], n);
+        }
+        NSData *wblob = [NSData dataWithBytesNoCopy:buf length:pos freeWhenDone:YES];
+
+        NSString *mil = [NSString stringWithFormat:
+            @"program(1.3)\n"
+            @"[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, "
+            @"{\"coremlc-version\", \"3505.4.1\"}, {\"coremltools-component-milinternal\", \"\"}, "
+            @"{\"coremltools-version\", \"9.0\"}})]\n"
+            @"{\n"
+            @"    func main<ios18>(tensor<fp16, [1, %d, 1, %d]> x) {\n"
+            @"        string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
+            @"        tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1, 1])];\n"
+            @"        tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0, 0, 0, 0])];\n"
+            @"        tensor<int32, [2]> dl = const()[name=string(\"dl\"), val=tensor<int32, [2]>([1, 1])];\n"
+            @"        int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
+            @"        tensor<fp16, [%d, %d, 1, 1]> Wg = const()[name=string(\"Wg\"), val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+            @"        tensor<fp16, [%d, %d, 1, 1]> Wu = const()[name=string(\"Wu\"), val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+            @"        tensor<fp16, [%d, %d, 1, 1]> Wd = const()[name=string(\"Wd\"), val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+            @"        tensor<fp16, [1, %d, 1, 1]> Ws = const()[name=string(\"Ws\"), val=tensor<fp16, [1, %d, 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+            @"        tensor<fp16, [1, %d, 1, %d]> g0 = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wg, x=x)[name=string(\"g0\")];\n"
+            @"        tensor<fp16, [1, %d, 1, %d]> u0 = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wu, x=x)[name=string(\"u0\")];\n"
+            @"        tensor<fp16, [1, %d, 1, %d]> sg = silu(x=g0)[name=string(\"sg\")];\n"
+            @"        tensor<fp16, [1, %d, 1, %d]> mid = mul(x=sg, y=u0)[name=string(\"mid\")];\n"
+            @"        tensor<fp16, [1, %d, 1, %d]> d0 = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wd, x=mid)[name=string(\"d0\")];\n"
+            @"        tensor<fp16, [1, 1, 1, %d]> sc0 = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Ws, x=x)[name=string(\"sc0\")];\n"
+            @"        tensor<fp16, [1, 1, 1, %d]> sc1 = sigmoid(x=sc0)[name=string(\"sc1\")];\n"
+            @"        tensor<fp16, [1, %d, 1, %d]> y = mul(x=d0, y=sc1)[name=string(\"y\")];\n"
+            @"    } -> (y);\n"
+            @"}\n",
+            Cin, S,
+            Ch, Cin, Ch, Cin, (unsigned long long)off[0],
+            Ch, Cin, Ch, Cin, (unsigned long long)off[1],
+            Cin, Ch, Cin, Ch, (unsigned long long)off[2],
+            Cin, Cin, (unsigned long long)off[3],
+            Ch, S, Ch, S, Ch, S, Ch, S, Cin, S, S, S, Cin, S];
+
+        NSData *milData = [mil dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *wdict = @{@"@model_path/weights/weight.bin": @{@"offset": @0, @"data": wblob}};
+        id desc = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+            (id)g_clsDesc, sel_registerName("modelWithMILText:weights:optionsPlist:"), milData, wdict, nil);
+        if (!desc) return NULL;
+        id mdl = ((id (*)(id, SEL, id))objc_msgSend)((id)g_clsModel, sel_registerName("inMemoryModelWithDescriptor:"), desc);
+        if (!mdl) return NULL;
+
+        NSString *hexId = ((id (*)(id, SEL))objc_msgSend)(mdl, sel_registerName("hexStringIdentifier"));
+        NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:hexId];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:[tmpDir stringByAppendingPathComponent:@"weights"] withIntermediateDirectories:YES attributes:nil error:nil];
+        [milData writeToFile:[tmpDir stringByAppendingPathComponent:@"model.mil"] atomically:YES];
+        [wblob writeToFile:[tmpDir stringByAppendingPathComponent:@"weights/weight.bin"] atomically:YES];
+
+        NSError *err = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(
+            mdl, sel_registerName("compileWithQoS:options:error:"), 21, @{}, &err);
+        if (ok) {
+            ok = ((BOOL (*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(
+                mdl, sel_registerName("loadWithQoS:options:error:"), 21, @{}, &err);
+        }
+        [fm removeItemAtPath:tmpDir error:nil];
+        if (!ok) return NULL;
+
+        AneHandle *h = (AneHandle *)calloc(1, sizeof(AneHandle));
+        if (!h) return NULL;
+        h->ioIn = make_surface((size_t)Cin * (size_t)S * 2);
+        h->ioOut = make_surface((size_t)Cin * (size_t)S * 2);
+        IOSurfaceLock(h->ioIn, 0, NULL);
+        memset(IOSurfaceGetBaseAddress(h->ioIn), 0, (size_t)Cin * (size_t)S * 2);
+        IOSurfaceUnlock(h->ioIn, 0, NULL);
+
+        id wIn = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)((id)g_clsIO, sel_registerName("objectWithIOSurface:"), h->ioIn);
+        id wOut = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)((id)g_clsIO, sel_registerName("objectWithIOSurface:"), h->ioOut);
+        id req = ((id (*)(id, SEL, id, id, id, id, id, id, id))objc_msgSend)(
+            (id)g_clsReq,
+            sel_registerName("requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:"),
+            @[wIn], @[@0], @[wOut], @[@0], nil, nil, @0);
+        h->mdl = (void *)CFBridgingRetain(mdl);
+        h->req = (void *)CFBridgingRetain(req);
+        h->cin = Cin;
+        h->cout = Cin;
+        h->seq = S;
+        h->done_sem = dispatch_semaphore_create(0);
+        snprintf(h->tmpDir, sizeof(h->tmpDir), "%s", tmpDir.UTF8String);
+        return (void *)h;
+    }
+}
+
 static inline float16x8_t bf16x8_to_f16x8(uint16x8_t b) {
     uint32x4_t lo = vshll_n_u16(vget_low_u16(b), 16);
     uint32x4_t hi = vshll_n_u16(vget_high_u16(b), 16);

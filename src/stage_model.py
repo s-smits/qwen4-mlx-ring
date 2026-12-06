@@ -249,6 +249,9 @@ class Qwen4StageModel(nn.Module):
             if self.has_ple:
                 self._bind_ple_layer(self.layers, ple_interleaved, ple_cache_rows)
 
+        self.eval()
+        mx.eval(self.parameters())
+
         compiled = compile_hyper_connections(self)
         omlx_gdn = False
         try:
@@ -269,6 +272,7 @@ class Qwen4StageModel(nn.Module):
             for layer in targets:
                 if "mlp" in layer:
                     raw_mlp = layer["mlp"]
+                    layer._raw_mlp = raw_mlp
                     comp_mlp = mx.compile(raw_mlp)
                     wrapped = wrap_zinc(raw_mlp, comp_mlp) if wrap_zinc is not None else None
                     layer["mlp"] = wrapped if wrapped is not None else comp_mlp
@@ -280,7 +284,6 @@ class Qwen4StageModel(nn.Module):
             from gathered_qkv import install_gathered_qkv
             qkv_patched = install_gathered_qkv(self)
         fused_projs = self._fuse_stage_projections(list(layer_list) + (list(self.mtp.layers) if rank == 0 else []))
-        self.eval()
         mx.eval(self.parameters())
         self._ane_engine = None
         self._ane_vocab = None
