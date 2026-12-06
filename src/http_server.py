@@ -109,6 +109,7 @@ def create_app(coord: Any) -> FastAPI:
             "disk_prefixes": len(getattr(coord, "_disk_prefixes", {})),
             "prefix_disk_stats": coord._prefix_disk.stats() if getattr(coord, "_prefix_disk", None) is not None else {},
             "prompt_lookup_hits": int(getattr(coord, "_pl_hits_total", 0)),
+            "ane": coord.model.ane_stats() if (coord.model is not None and hasattr(coord.model, "ane_stats")) else {"enabled": False},
             "streaming": True,
             "rank_peak_rss_gb": dict(coord._rank_peak_rss_gb),
             "rank_swap_used_mb": dict(coord._rank_swap_used_mb),

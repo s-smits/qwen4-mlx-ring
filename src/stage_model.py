@@ -282,10 +282,17 @@ class Qwen4StageModel(nn.Module):
         fused_projs = self._fuse_stage_projections(list(layer_list) + (list(self.mtp.layers) if rank == 0 else []))
         self.eval()
         mx.eval(self.parameters())
+        self._ane_engine = None
+        try:
+            from ane_offload import attach_ane_offload
+            self._ane_engine = attach_ane_offload(self)
+        except Exception as ane_exc:
+            print(f"[rank{rank}] WARNING: ANE offload init skipped: {ane_exc}", flush=True)
         print(
             f"[rank{rank}] Topology={self.topology} kv_bits={self.kv_bits} compiled={compiled} HC paths, "
             f"compiled_mlps={compiled_mlps}, zinc_mlps={zinc_mlps}, omlx_gdn={omlx_gdn}, "
-            f"gathered_qkv={qkv_patched}, fused_projs={fused_projs}",
+            f"gathered_qkv={qkv_patched}, fused_projs={fused_projs}, "
+            f"ane_kernels={len(self._ane_engine._handles) if self._ane_engine is not None else 0}",
             flush=True,
         )
 
@@ -577,6 +584,8 @@ class Qwen4StageModel(nn.Module):
         ssm_mask = q35_language._create_qwen3_5_ssm_mask(h, caches[ssm_idx]) if ssm_idx is not None else None
         defer, write, last_i = hc_fused.write_enabled(), None, len(layers) - 1
         need_sink = speculative or target_verify
+        ane_eng = getattr(self, "_ane_engine", None)
+        ane_active = ane_eng is not None and ane_eng.active_for_seq(int(h.shape[0]), int(h.shape[1]))
         for i, (layer, lcache) in enumerate(zip(layers, caches)):
             do_defer = defer and (leave_deferred or i < last_i)
             out = layer(
@@ -586,7 +595,8 @@ class Qwen4StageModel(nn.Module):
             )
             h, write = (out[0], out[1:]) if do_defer else (out, None)
             if h.shape[1] >= 64:
-                mx.eval(h, *write) if write is not None else mx.eval(h)
+                if not ane_active:
+                    mx.eval(h, *write) if write is not None else mx.eval(h)
                 if not layer.is_linear:
                     mx.clear_cache()
             elif h.shape[1] <= 8 and _ASYNC_EVAL_STRIDE > 0 and ((i + 1) % _ASYNC_EVAL_STRIDE == 0) and i < last_i:
@@ -665,7 +675,13 @@ class Qwen4StageModel(nn.Module):
         logits = head(mtp_out[:, -1:, :] if last_only else mtp_out)
         return (logits, hc_hidden) if return_hidden else logits
 
+    def ane_stats(self) -> Dict[str, Any]:
+        eng = getattr(self, "_ane_engine", None)
+        return eng.stats() if eng is not None else {"enabled": False, "kernels": 0, "min_tokens": 0, "calls": 0, "compile_s": 0.0}
+
     def close(self) -> None:
+        if getattr(self, "_ane_engine", None) is not None:
+            self._ane_engine.close()
         if self._ple_emb_ref is not None and hasattr(self._ple_emb_ref, "close"):
             self._ple_emb_ref.close()
 

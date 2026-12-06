@@ -48,17 +48,22 @@ rm -rf "$VENDOR_DIR/mlx_vlm/models/qwen4_exp"
 cp -R "$TMP_DIR/omlx/src/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp" \
       "$VENDOR_DIR/mlx_vlm/models/qwen4_exp"
 
-echo "=== 4/5 Building native ARM64 NEON + GCD fast_wire library (src/libfast_wire.dylib) ==="
+echo "=== 4/5 Building native ARM64 NEON + GCD fast_wire & ANE offload libraries ==="
 /usr/bin/clang -isysroot "$(xcrun --show-sdk-path)" -O3 -arch arm64 -dynamiclib -fblocks \
   -o "$REPO_ROOT/src/libfast_wire.dylib" \
   "$REPO_ROOT/src/fast_wire.c" -lm -lcompression
 codesign -s - --force "$REPO_ROOT/src/libfast_wire.dylib"
+/usr/bin/clang -isysroot "$(xcrun --show-sdk-path)" -O3 -arch arm64 -fobjc-arc -dynamiclib \
+  -framework Foundation -framework IOSurface -ldl \
+  -o "$REPO_ROOT/src/libane_bridge.dylib" \
+  "$REPO_ROOT/src/ane_bridge.m"
+codesign -s - --force "$REPO_ROOT/src/libane_bridge.dylib"
 
 echo "=== 5/5 Verifying MLX Metal + runtime imports ==="
 PYTHONPATH="$VENDOR_DIR:$REPO_ROOT/src" "$VENV_DIR/bin/python" -c '
 import mlx.core as mx
-import protocol, prefix_disk, gathered_qkv, ple_store, sampling, http_server, stage_model, zinc_kernels
+import protocol, prefix_disk, ane_offload, gathered_qkv, ple_store, sampling, http_server, stage_model, zinc_kernels
 from mlx_vlm.models.qwen4_exp import qsa_fast, hc_fused
-print("OK: mlx", mx.__version__, "| device:", mx.default_device(), "| fast_wire:", protocol._FAST_WIRE_LIB is not None)
+print("OK: mlx", mx.__version__, "| device:", mx.default_device(), "| fast_wire:", protocol._FAST_WIRE_LIB is not None, "| ane:", ane_offload._load_ane_lib() is not None)
 '
 echo "Node setup complete."
