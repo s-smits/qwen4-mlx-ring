@@ -13,3 +13,4 @@ active_topology
 last_start_args
 *.log
 *.safetensors
+*.dylib
