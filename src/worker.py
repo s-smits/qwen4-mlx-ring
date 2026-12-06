@@ -26,7 +26,7 @@ for _p in (str(_CLUSTER_DIR / "vendor"), str(_CLUSTER_DIR)):
         sys.path.insert(0, _p)
 
 from protocol import (  # noqa: E402
-    FLAG_FAST_VERIFY, FLAG_SAVE_PREFIX, FLAG_VERIFY, FLAG_WIRE_ANY,
+    FLAG_FAST_VERIFY, FLAG_RESTORE_OK, FLAG_SAVE_PREFIX, FLAG_VERIFY, FLAG_WIRE_ANY,
     MSG_PING, MSG_PONG, MSG_RESET, MSG_RESTORE_PREFIX, MSG_STEP, MSG_STEP_BATCH,
     connect_with_retry, decode_commit_aux, materialize_tensors_mx, pack_h_bf16_cpu,
     recv_msg, send_msg, tune_socket, unpack_batch_payload, unpack_batch_payload_np,
@@ -123,10 +123,15 @@ def _start_tcp_reader(
             try:
                 with ple_lock:
                     if mtype == MSG_RESET:
-                        ple_hist.pop(rid, None); ple_pending.pop(rid, None); ple_snaps.pop(rid, None); return None
+                        if rid == 0:
+                            ple_hist.clear(); ple_pending.clear(); ple_snaps.clear()
+                        else:
+                            ple_hist.pop(rid, None); ple_pending.pop(rid, None); ple_snaps.pop(rid, None)
+                        return None
                     if mtype == MSG_RESTORE_PREFIX:
                         ple_hist.pop(rid, None); ple_pending.pop(rid, None)
                         if (snap := ple_snaps.pop(rid, None)) is not None: ple_hist[aux] = list(snap)
+                        else: ple_hist.pop(aux, None)
                         return None
                     if mtype == MSG_STEP:
                         np_t, _ = unpacked; items_list = [(rid, 0, aux)]
@@ -217,10 +222,21 @@ def run_worker(
         low_ram = total_ram <= 9 * (1024**3)
         cache_cap = (128 if low_ram else 512) * 1024 * 1024
         mx.set_cache_limit(cache_cap)
-        if low_ram and hasattr(mx, "set_wired_limit"):
-            try: mx.set_wired_limit(5376 * 1024 * 1024)
-            except Exception: pass
-        print(f"[rank{rank}] MLX cache limit {cache_cap // (1024*1024)} MiB (RAM={total_ram // (1024**3)} GiB)", flush=True)
+        os_reserve_mb = int(os.environ.get("QWEN4_OS_RESERVE_MB", "2048") or "2048")
+        wired_cap = max(2048 * 1024 * 1024, total_ram - os_reserve_mb * 1024 * 1024)
+        if hasattr(mx, "set_wired_limit"):
+            try:
+                prev_w = mx.set_wired_limit(wired_cap)
+                print(
+                    f"[rank{rank}] MLX cache limit {cache_cap // (1024*1024)} MiB, "
+                    f"wired limit {wired_cap // (1024*1024)} MiB (prev={int(prev_w) // (1024*1024)} MiB, "
+                    f"RAM={total_ram // (1024**3)} GiB, reserve={os_reserve_mb} MiB)",
+                    flush=True,
+                )
+            except Exception as w_exc:
+                print(f"[rank{rank}] WARNING: mx.set_wired_limit({wired_cap // (1024*1024)} MiB) failed: {w_exc}", flush=True)
+        else:
+            print(f"[rank{rank}] MLX cache limit {cache_cap // (1024*1024)} MiB (RAM={total_ram // (1024**3)} GiB)", flush=True)
     except Exception:
         pass
 
@@ -268,28 +284,37 @@ def run_worker(
         h_u16_mx = h_out.view(mx.uint16)
         down_sender.send_cpu_h(msg_type, req_id, step_id, aux, flags, np.asarray(h_u16_mx), tuple(h_out.shape), qm, dict(meta), batch_items=batch_items, keepalive=h_u16_mx)
 
-    while True:
-        t_recv, msg, pre_unpacked, pre_ple_u16 = work_q.get()
+    def _dispatch_msg(t_recv: float, msg: tuple, pre_unpacked: Any, pre_ple_u16: Any) -> None:
         msg_type, flags, req_id, step_id, aux, payload = msg
         active_batch_rids: Optional[List[int]] = None
         try:
             if msg_type == MSG_PING:
-                down_sender.send(MSG_PONG if rank == 3 else MSG_PING, req_id, step_id, aux, flags, payload); continue
+                down_sender.send(MSG_PONG if rank == 3 else MSG_PING, req_id, step_id, aux, flags, payload); return
             if msg_type == MSG_RESET:
-                evict_req(req_id); mx.clear_cache()
+                if req_id == 0:
+                    for rid_k in list(caches_by_req.keys()):
+                        evict_req(rid_k)
+                    pending_tx.clear(); caches_by_req.clear(); prefix_snaps.clear()
+                else:
+                    evict_req(req_id)
+                mx.clear_cache()
                 if rank in (1, 2): down_sender.send(MSG_RESET, req_id, step_id, aux, flags, b"")
-                continue
+                return
             if msg_type == MSG_RESTORE_PREFIX:
                 tx_info, old_c, snap = pending_tx.pop(req_id, None), caches_by_req.pop(req_id, None), prefix_snaps.pop(req_id, None)
                 if tx_info is not None and old_c is not None:
                     try: model.abort_speculative(old_c, tx_info[0])
                     except Exception: pass
-                if old_c is not None and snap is not None:
+                out_flags = flags
+                if (flags & FLAG_RESTORE_OK) and old_c is not None and snap is not None:
                     caches_by_req[aux] = model.restore_prefix(old_c, snap); mx.clear_cache()
                 else:
-                    print(f"[rank{rank}] WARNING: missing prefix snap for req={req_id} -> {aux}", flush=True)
-                if rank in (1, 2): down_sender.send(MSG_RESTORE_PREFIX, req_id, step_id, aux, flags, b"")
-                continue
+                    out_flags &= ~FLAG_RESTORE_OK
+                    evict_req(aux)
+                    if old_c is None or snap is None:
+                        print(f"[rank{rank}] WARNING: missing prefix snap for req={req_id} -> {aux}", flush=True)
+                down_sender.send(MSG_RESTORE_PREFIX, req_id, step_id, aux, out_flags, b"")
+                return
 
             if msg_type == MSG_STEP:
                 tensors, meta = (materialize_tensors_mx(pre_unpacked[0]), pre_unpacked[1]) if pre_unpacked is not None else unpack_tensors(payload)
@@ -315,7 +340,7 @@ def run_worker(
                 send_h(MSG_STEP, req_id, step_id, aux, flags, h_out, t_g0, meta)
                 if low_ram and seq_len >= 64:
                     mx.clear_cache()
-                continue
+                return
 
             if msg_type == MSG_STEP_BATCH:
                 q_wait_ms = (time.perf_counter() - t_recv) * 1000.0
@@ -339,7 +364,7 @@ def run_worker(
                 else:
                     h_out = model.forward_stage_batch(inp, per_req_caches, speculative=is_verify)
                 send_h(MSG_STEP_BATCH, req_id, step_id, aux, flags, h_out, t_g0, meta, batch_items=items)
-                continue
+                return
 
             print(f"[rank{rank}] Unknown msg_type={msg_type}", flush=True)
         except Exception as exc:
@@ -349,6 +374,9 @@ def run_worker(
             for rid in (active_batch_rids if active_batch_rids is not None else [req_id]):
                 evict_req(rid)
             mx.clear_cache()
+
+    while True:
+        _dispatch_msg(*work_q.get())
 
 
 def main() -> None:

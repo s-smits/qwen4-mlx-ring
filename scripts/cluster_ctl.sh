@@ -125,13 +125,9 @@ case "$cmd" in
       host="${HOSTS[$i]}"
       rank="${RANKS[$i]}"
       cmd_args="${CMDS[$i]}"
-      if [ "$rank" = "rank2" ] || [ "$rank" = "rank3" ]; then
-        WIRED_CMD="sudo -n sysctl -w iogpu.wired_limit_mb=5632 >/dev/null 2>&1 || true;"
-      else
-        WIRED_CMD=""
-      fi
+      WIRED_CMD="RAM_MB=\$(( \$(sysctl -n hw.memsize) / 1048576 )); W_MB=\$(( RAM_MB - ${QWEN4_OS_RESERVE_MB:-2048} )); [ \"\$W_MB\" -lt 2048 ] && W_MB=2048; if sudo -n sysctl -w iogpu.wired_limit_mb=\$W_MB >/dev/null 2>&1; then ACTUAL_W=\$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo ?); echo \"[$rank] iogpu.wired_limit_mb=\$ACTUAL_W (requested=\$W_MB, RAM=\$RAM_MB MiB)\"; else echo \"[$rank] WARNING: failed to set iogpu.wired_limit_mb=\$W_MB\"; fi;"
       nohup ssh -n "${SSH_OPTS[@]}" -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$host" \
-        "mkdir -p $REMOTE_DIR/pids $REMOTE_DIR/logs; echo \$\$ > $REMOTE_DIR/pids/$rank.pid; sudo -n renice -n -10 \$\$ >/dev/null 2>&1 || true; sudo -n sysctl -w net.inet.tcp.local_slowstart_flightsize=32 >/dev/null 2>&1 || true; $WIRED_CMD exec caffeinate -i -s env QWEN4_ZINC_MOE=$QWEN4_ZINC_MOE QWEN4_TCP_CONNS=$QWEN4_TCP_CONNS QWEN4_TCP_QOS=$QWEN4_TCP_QOS QWEN4_TCP_BUF_KB=$QWEN4_TCP_BUF_KB QWEN4_ASYNC_EVAL_STRIDE=$QWEN4_ASYNC_EVAL_STRIDE PYTHONPATH=$REMOTE_DIR/vendor:$REMOTE_DIR/src $REMOTE_PYTHON -u $REMOTE_DIR/$cmd_args > $REMOTE_DIR/logs/$rank.log 2>&1" \
+        "{ mkdir -p $REMOTE_DIR/pids $REMOTE_DIR/logs; echo \$\$ > $REMOTE_DIR/pids/$rank.pid; sudo -n renice -n -10 \$\$ >/dev/null 2>&1 || true; sudo -n sysctl -w net.inet.tcp.local_slowstart_flightsize=32 >/dev/null 2>&1 || true; $WIRED_CMD exec caffeinate -i -s env QWEN4_OS_RESERVE_MB=${QWEN4_OS_RESERVE_MB:-2048} QWEN4_ZINC_MOE=$QWEN4_ZINC_MOE QWEN4_TCP_CONNS=$QWEN4_TCP_CONNS QWEN4_TCP_QOS=$QWEN4_TCP_QOS QWEN4_TCP_BUF_KB=$QWEN4_TCP_BUF_KB QWEN4_ASYNC_EVAL_STRIDE=$QWEN4_ASYNC_EVAL_STRIDE PYTHONPATH=$REMOTE_DIR/vendor:$REMOTE_DIR/src $REMOTE_PYTHON -u $REMOTE_DIR/$cmd_args; } > $REMOTE_DIR/logs/$rank.log 2>&1" \
         >/dev/null 2>&1 < /dev/null &
       echo $! > "$PID_DIR/ssh_$rank.pid"
       printf "[%-10s %s] ssh_pid=%s\n" "$host" "$rank" "$!"

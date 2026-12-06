@@ -352,7 +352,7 @@ _QSA_FUSED_SDPA_P2_SRC = r"""
     }
     const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
     const float sig_g = 1.0f / (1.0f + metal::precise::exp(-float(Gate[size_t(lhq) * 256ul + d])));
-    Out[size_t(lhq) * 256ul + d] = static_cast<OutT>(o_tot * inv_l * sig_g);
+    Out[size_t(lhq) * 256ul + d] = static_cast<OutT>(o_tot * inv_l) * static_cast<OutT>(sig_g);
 """
 
 

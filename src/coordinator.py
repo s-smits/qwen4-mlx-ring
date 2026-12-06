@@ -31,9 +31,9 @@ for _p in (str(_CLUSTER_DIR / "vendor"), str(_CLUSTER_DIR)):
 
 from http_server import create_app  # noqa: E402
 from protocol import (  # noqa: E402
-    FLAG_FAST_VERIFY, FLAG_SAVE_PREFIX, FLAG_VERIFY, MSG_PING, MSG_PONG, MSG_RESET,
-    MSG_RESTORE_PREFIX, MSG_STEP, MSG_STEP_BATCH, WIRE_MODES, connect_with_retry,
-    encode_commit_aux, materialize_tensors_mx, pack_tensors, pack_tokens_batch_np,
+    FLAG_FAST_VERIFY, FLAG_RESTORE_OK, FLAG_SAVE_PREFIX, FLAG_VERIFY, MSG_PING, MSG_PONG,
+    MSG_RESET, MSG_RESTORE_PREFIX, MSG_STEP, MSG_STEP_BATCH, WIRE_MODES, connect_with_retry,
+    encode_commit_aux, materialize_tensors_mx, pack_tokens_batch_np, pack_tokens_step_np,
     recv_msg, send_msg, tune_socket, unpack_batch_payload, unpack_batch_payload_np,
     unpack_tensors, unpack_tensors_np, wire_flag_for_mode,
 )
@@ -86,6 +86,7 @@ class ActiveRequest:
     loop_breaker: bool = False; max_thinking_tokens: int = 0; loop_breaks: int = 0; last_loop_break_pos: int = 0
     thinking_tokens: int = 0; thinking_soft_nudged: bool = False; thinking_force_closed: bool = False
     collect_logprobs: bool = False; force_tokens: Optional[List[int]] = None
+    effective_wire_mode: str = "raw"
     token_logprobs: List[float] = field(default_factory=list)
     top1_tokens: List[int] = field(default_factory=list)
     top2_margins: List[float] = field(default_factory=list)
@@ -137,9 +138,13 @@ class DistributedQwen4Coordinator:
         self._rank_peak_rss_gb: Dict[str, float] = {}
         self._r1_ple_stats: Dict[str, Any] = {}
         self._pong_q: queue.Queue = queue.Queue()
+        self._restore_ack_q: queue.Queue = queue.Queue()
         self._cond = threading.Condition()
+        self._r1_send_lock = threading.Lock()
         self._r1_sock: Optional[socket.socket] = None
+        self._r1_needs_session_reset = True
         self._r1_ready, self._engine_ready = threading.Event(), threading.Event()
+        self._engine_error: Optional[BaseException] = None
         self._req_counter = self._batch_counter = 1
         self._active_count = self._active_tokens = self._batch_cnt = 0
         self._r0_q_sum = self._wire_sum = 0.0
@@ -159,6 +164,8 @@ class DistributedQwen4Coordinator:
         self._start_listener(r3_listen_port, lambda c: threading.Thread(target=self._r3_reader, args=(c,), daemon=True).start(), "r3 return")
         threading.Thread(target=self._engine_main, daemon=True).start()
         self._engine_ready.wait()
+        if self._engine_error is not None:
+            raise self._engine_error
 
     @staticmethod
     def _extract_eos_ids(stage_dir: Path) -> set[int]:
@@ -188,18 +195,24 @@ class DistributedQwen4Coordinator:
         threading.Thread(target=loop, daemon=True).start()
 
     def _accept_r1(self, conn: socket.socket) -> None:
-        if self._r1_sock is not None:
-            try: self._r1_sock.close()
-            except Exception: pass
-        self._r1_sock = conn; self._r1_ready.set()
+        conn.settimeout(30.0)
+        with self._r1_send_lock:
+            if self._r1_sock is not None:
+                try: self._r1_sock.close()
+                except Exception: pass
+            self._r1_sock = conn
+            self._r1_needs_session_reset = True
+            self._r1_ready.set()
 
     def _r3_reader(self, conn: socket.socket) -> None:
         try:
             while True:
-                mtype, _fl, rid, sid, _aux, pl = recv_msg(conn)
+                mtype, fl, rid, sid, aux, pl = recv_msg(conn)
                 t_recv = time.perf_counter()
                 if mtype == MSG_PONG:
                     self._pong_q.put((rid, sid, t_recv)); continue
+                if mtype == MSG_RESTORE_PREFIX:
+                    self._restore_ack_q.put((rid, aux, fl)); continue
                 unpacked: Any = unpack_batch_payload_np(pl) if (mtype == MSG_STEP_BATCH and pl) else (unpack_tensors_np(pl) if (mtype == MSG_STEP and pl) else pl)
                 with self._cond:
                     if mtype == MSG_STEP_BATCH: self._r3_batch_inbox[sid] = (unpacked, t_recv)
@@ -212,22 +225,35 @@ class DistributedQwen4Coordinator:
             except Exception: pass
 
     def _send_r1(self, msg_type: int, req_id: int = 0, step_id: int = 0, aux: int = 0, flags: int = 0, payload: bytes = b"") -> None:
-        if self._r1_sock is None:
-            if self.rank1_host == "listen":
-                if not self._r1_ready.wait(timeout=180.0): raise TimeoutError("Timed out waiting for Rank 1 reverse-dial")
-            else:
-                self._r1_sock = connect_with_retry(self.rank1_host, self.rank1_port, timeout=180.0)
-        sock = self._r1_sock
-        assert sock is not None
-        try:
-            send_msg(sock, msg_type, req_id=req_id, step_id=step_id, aux=aux, flags=flags, payload=payload)
-        except Exception:
-            try: sock.close()
-            except Exception: pass
-            if self._r1_sock is sock:
-                self._r1_sock = None
-                self._r1_ready.clear()
-            raise
+        with self._r1_send_lock:
+            if self._r1_sock is None:
+                if self.rank1_host == "listen":
+                    self._r1_send_lock.release()
+                    try:
+                        if not self._r1_ready.wait(timeout=180.0): raise TimeoutError("Timed out waiting for Rank 1 reverse-dial")
+                    finally:
+                        self._r1_send_lock.acquire()
+                else:
+                    sock_new = connect_with_retry(self.rank1_host, self.rank1_port, timeout=180.0)
+                    sock_new.settimeout(30.0)
+                    self._r1_sock = sock_new
+                    self._r1_needs_session_reset = True
+            sock = self._r1_sock
+            if sock is None:
+                raise ConnectionError("Rank 1 socket unavailable")
+            try:
+                if self._r1_needs_session_reset and msg_type != MSG_PING:
+                    send_msg(sock, MSG_RESET, req_id=0)
+                    self._r1_needs_session_reset = False
+                send_msg(sock, msg_type, req_id=req_id, step_id=step_id, aux=aux, flags=flags, payload=payload)
+            except Exception:
+                try: sock.close()
+                except Exception: pass
+                if self._r1_sock is sock:
+                    self._r1_sock = None
+                    self._r1_needs_session_reset = True
+                    self._r1_ready.clear()
+                raise
 
     def ping_ring(self, rounds: int = 3) -> List[float]:
         out = []
@@ -318,11 +344,11 @@ class DistributedQwen4Coordinator:
             return
         if req.mtp_pending_hidden is None:
             if len(chunk_ids) > 1:
-                self.model.mtp_forward(raw_hidden[:, :-1, :], mx.array([chunk_ids[1:]], dtype=mx.int32), req.mtp_cache, return_hidden=True, skip_head=True)
+                self.model.mtp_prime_cache(raw_hidden[:, :-1, :], mx.array([chunk_ids[1:]], dtype=mx.int32), req.mtp_cache)
                 req.mtp_hist_offset += len(chunk_ids) - 1
         else:
             h_in = req.mtp_pending_hidden if len(chunk_ids) == 1 else mx.concatenate([req.mtp_pending_hidden, raw_hidden[:, :-1, :]], axis=1)
-            self.model.mtp_forward(h_in, mx.array([chunk_ids], dtype=mx.int32), req.mtp_cache, return_hidden=True, skip_head=True)
+            self.model.mtp_prime_cache(h_in, mx.array([chunk_ids], dtype=mx.int32), req.mtp_cache)
             req.mtp_hist_offset += len(chunk_ids)
         req.mtp_pending_hidden = mx.contiguous(raw_hidden[:, -1:, :]); mx.eval(req.mtp_pending_hidden)
 
@@ -382,43 +408,65 @@ class DistributedQwen4Coordinator:
 
     def _engine_main(self) -> None:
         try:
-            ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-            cap = (256 if ram <= 9 * (1024**3) else 512) * 1024 * 1024
-            mx.set_cache_limit(cap)
-            print(f"[rank0] MLX cache limit {cap // (1024*1024)} MiB (RAM={ram // (1024**3)} GiB)", flush=True)
-        except Exception:
-            pass
-        t0 = time.perf_counter()
-        self.model = Qwen4StageModel(
-            0, self.stage_dir, draft_lm_head_bits=self.draft_lm_head_bits, kv_bits=self.kv_bits,
-            ple_interleaved=self.ple_interleaved, ple_cache_rows=self.ple_cache_rows, compile_mlp=self.compile_mlp,
-        )
-        print(f"[rank0] Loaded Topology={self.model.topology} Coda {self.model.coda_ids} + MTP (draft={self.draft_lm_head_bits}b, kv={self.kv_bits}b, wire={self.wire_mode}) in {time.perf_counter()-t0:.2f}s", flush=True)
-        tw0, width = time.perf_counter(), self.model.text.hc_count * self.model.text.hidden_size
-        for sl in (1, 4):
-            c0, toks = self.model.make_cache(), mx.zeros((1, sl), dtype=mx.int32)
-            logits, raw_h, _, _ = self.model.forward_coda(mx.zeros((1, sl, width), dtype=mx.bfloat16), c0, target_verify=(sl > 1))
-            if self.load_mtp:
-                ml, mh = self.model.mtp_forward(raw_h, toks, self.model.make_mtp_cache(), return_hidden=True); mx.eval(ml, mh)
-            del c0, toks, logits, raw_h
-        mx.clear_cache()
-        print(f"[rank0] Metal warmup (L=1,4) complete in {time.perf_counter()-tw0:.2f}s", flush=True)
-        self._engine_ready.set()
+            try:
+                ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+                cap = (256 if ram <= 9 * (1024**3) else 512) * 1024 * 1024
+                mx.set_cache_limit(cap)
+                os_reserve_mb = int(os.environ.get("QWEN4_OS_RESERVE_MB", "2048") or "2048")
+                wired_cap = max(2048 * 1024 * 1024, ram - os_reserve_mb * 1024 * 1024)
+                if hasattr(mx, "set_wired_limit"):
+                    try:
+                        prev_w = mx.set_wired_limit(wired_cap)
+                        print(
+                            f"[rank0] MLX cache limit {cap // (1024*1024)} MiB, "
+                            f"wired limit {wired_cap // (1024*1024)} MiB (prev={int(prev_w) // (1024*1024)} MiB, "
+                            f"RAM={ram // (1024**3)} GiB, reserve={os_reserve_mb} MiB)",
+                            flush=True,
+                        )
+                    except Exception as w_exc:
+                        print(f"[rank0] WARNING: mx.set_wired_limit({wired_cap // (1024*1024)} MiB) failed: {w_exc}", flush=True)
+                else:
+                    print(f"[rank0] MLX cache limit {cap // (1024*1024)} MiB (RAM={ram // (1024**3)} GiB)", flush=True)
+            except Exception as exc:
+                print(f"[rank0] WARNING: failed to configure MLX memory limits: {exc}", flush=True)
+            t0 = time.perf_counter()
+            self.model = Qwen4StageModel(
+                0, self.stage_dir, draft_lm_head_bits=self.draft_lm_head_bits, kv_bits=self.kv_bits,
+                ple_interleaved=self.ple_interleaved, ple_cache_rows=self.ple_cache_rows, compile_mlp=self.compile_mlp,
+            )
+            print(f"[rank0] Loaded Topology={self.model.topology} Coda {self.model.coda_ids} + MTP (draft={self.draft_lm_head_bits}b, kv={self.kv_bits}b, wire={self.wire_mode}) in {time.perf_counter()-t0:.2f}s", flush=True)
+            tw0, width = time.perf_counter(), self.model.text.hc_count * self.model.text.hidden_size
+            for sl in (1, 4):
+                c0, toks = self.model.make_cache(), mx.zeros((1, sl), dtype=mx.int32)
+                logits, raw_h, _, _ = self.model.forward_coda(mx.zeros((1, sl, width), dtype=mx.bfloat16), c0, target_verify=(sl > 1))
+                if self.load_mtp:
+                    ml, mh = self.model.mtp_forward(raw_h, toks, self.model.make_mtp_cache(), return_hidden=True); mx.eval(ml, mh)
+                del c0, toks, logits, raw_h
+            mx.clear_cache()
+            print(f"[rank0] Metal warmup (L=1,4) complete in {time.perf_counter()-tw0:.2f}s", flush=True)
+        except BaseException as exc:
+            self._engine_error = exc
+            return
+        finally:
+            self._engine_ready.set()
         self._engine_loop()
 
     def _send_step(self, req: ActiveRequest, token_ids: List[int], kind: str, is_verify: bool = False, is_final_prefill: bool = False, save_prefix: bool = False) -> InFlightStep:
         sid = req.step_id; req.step_id += 1; req.busy = True
         aux = encode_commit_aux(req.prev_verify_len, req.prev_keep_len); req.prev_verify_len = req.prev_keep_len = 0
         req.pending_tx0 = self.model.begin_speculative(req.cache0, len(token_ids), batched=(req.fast_verify and 2 <= len(token_ids) <= 8)) if (is_verify and len(token_ids) > 1) else None
-        send_map = {"tokens": mx.array([token_ids], dtype=mx.int32)}
-        if kind == "prefill" and not is_final_prefill and req.prefill_pos < len(req.prompt_tokens):
-            send_map["next_tokens"] = mx.array([req.prompt_tokens[req.prefill_pos : min(req.prefill_pos + req.prefill_chunk, len(req.prompt_tokens))]], dtype=mx.int32)
-        flags = (FLAG_VERIFY if (is_verify and len(token_ids) > 1) else 0) | (wire_flag_for_mode(self.wire_mode) if req.wire_int8 else 0) | (FLAG_SAVE_PREFIX if save_prefix else 0) | (FLAG_FAST_VERIFY if req.fast_verify else 0)
+        next_toks = (
+            req.prompt_tokens[req.prefill_pos : min(req.prefill_pos + req.prefill_chunk, len(req.prompt_tokens))]
+            if (kind == "prefill" and not is_final_prefill and req.prefill_pos < len(req.prompt_tokens))
+            else None
+        )
+        wmode = req.effective_wire_mode
+        flags = (FLAG_VERIFY if (is_verify and len(token_ids) > 1) else 0) | (wire_flag_for_mode(wmode) if wmode != "raw" else 0) | (FLAG_SAVE_PREFIX if save_prefix else 0) | (FLAG_FAST_VERIFY if req.fast_verify else 0)
         t_send = time.perf_counter()
-        self._send_r1(MSG_STEP, req_id=req.req_id, step_id=sid, aux=aux, flags=flags, payload=pack_tensors(send_map))
+        self._send_r1(MSG_STEP, req_id=req.req_id, step_id=sid, aux=aux, flags=flags, payload=pack_tokens_step_np(token_ids, next_toks))
         return InFlightStep(req, sid, kind, token_ids, t_send, is_final_prefill, save_prefix)
 
-    def _send_batch_step(self, entries: List[Tuple[ActiveRequest, List[int]]], is_verify: bool, wire_int8: bool, fast_verify: bool) -> InFlightBatchStep:
+    def _send_batch_step(self, entries: List[Tuple[ActiveRequest, List[int]]], is_verify: bool, wire_mode: str, fast_verify: bool) -> InFlightBatchStep:
         bid = self._batch_counter; self._batch_counter += 1
         items, steps, tok_rows = [], [], []
         for req, toks in entries:
@@ -426,11 +474,24 @@ class DistributedQwen4Coordinator:
             aux = encode_commit_aux(req.prev_verify_len, req.prev_keep_len); req.prev_verify_len = req.prev_keep_len = 0
             req.pending_tx0 = self.model.begin_speculative(req.cache0, len(toks), batched=True) if (is_verify and len(toks) > 1) else None
             items.append((req.req_id, sid, aux)); tok_rows.append(toks); steps.append(InFlightStep(req, sid, "decode", toks, 0.0))
-        flags = (FLAG_VERIFY if is_verify else 0) | (wire_flag_for_mode(self.wire_mode) if wire_int8 else 0) | (FLAG_FAST_VERIFY if fast_verify else 0)
+        flags = (FLAG_VERIFY if is_verify else 0) | (wire_flag_for_mode(wire_mode) if wire_mode != "raw" else 0) | (FLAG_FAST_VERIFY if fast_verify else 0)
         t_send = time.perf_counter()
         for st in steps: st.t_send = t_send
         self._send_r1(MSG_STEP_BATCH, step_id=bid, aux=len(steps), flags=flags, payload=pack_tokens_batch_np(items, tok_rows))
         return InFlightBatchStep(bid, steps, t_send, is_verify)
+
+    def _wait_restore_ack(self, old_rid: int, new_rid: int, timeout: float = 10.0) -> bool:
+        deadline = time.perf_counter() + timeout
+        while True:
+            rem = deadline - time.perf_counter()
+            if rem <= 0:
+                return False
+            try:
+                rid, aux, fl = self._restore_ack_q.get(timeout=rem)
+            except queue.Empty:
+                return False
+            if rid == old_rid and aux == new_rid:
+                return bool(fl & FLAG_RESTORE_OK)
 
     def _admit_request(self, req: ActiveRequest, active_toks: int, need_toks: int, total_pending: int) -> None:
         if req.force_tokens is not None:
@@ -440,28 +501,41 @@ class DistributedQwen4Coordinator:
             if req.use_mtp: req.draft_k = min(req.draft_k, self.batch_draft_k)
         else:
             req.use_mtp = self.load_mtp and req.draft_k > 0
+        req.effective_wire_mode = self.wire_mode if req.wire_int8 else "raw"
         req.t_start = time.perf_counter()
 
-        best = max(((len(e["prompt_tokens"]), cid) for cid, e in self._prefix_cache.items() if req.parse_channels and len(e["prompt_tokens"]) < len(req.prompt_tokens) and req.prompt_tokens[: len(e["prompt_tokens"])] == e["prompt_tokens"]), default=(0, None))
+        best = max(
+            (
+                (len(e["prompt_tokens"]), cid)
+                for cid, e in self._prefix_cache.items()
+                if req.parse_channels
+                and e.get("wire_mode") == req.effective_wire_mode
+                and (not req.use_mtp or (e.get("mtp_cache") is not None and e.get("mtp_snap_pending_hidden") is not None))
+                and len(e["prompt_tokens"]) < len(req.prompt_tokens)
+                and req.prompt_tokens[: len(e["prompt_tokens"])] == e["prompt_tokens"]
+            ),
+            default=(0, None),
+        )
         matched_len, matched_rid = best
         if matched_rid is not None:
             entry = self._prefix_cache.pop(matched_rid)
             try:
                 req.cache0 = self.model.restore_prefix(entry["cache0"], entry["snap0"])
-                if req.use_mtp and entry.get("mtp_cache") is not None:
+                if req.use_mtp:
                     mc = entry["mtp_cache"]; saved_off = int(entry["mtp_snap_offset"])
                     if (delta := int(mc[0].offset) - saved_off) > 0:
                         for c in mc: c.trim(delta)
                     req.mtp_cache, req.mtp_hist_offset, req.mtp_pending_hidden = mc, saved_off, entry.get("mtp_snap_pending_hidden")
-                elif req.use_mtp:
-                    req.mtp_cache = self.model.make_mtp_cache()
-                self._send_r1(MSG_RESTORE_PREFIX, req_id=matched_rid, aux=req.req_id)
+                self._send_r1(MSG_RESTORE_PREFIX, req_id=matched_rid, aux=req.req_id, flags=FLAG_RESTORE_OK)
+                if not self._wait_restore_ack(matched_rid, req.req_id):
+                    raise RuntimeError("Ring worker missed prefix snapshot")
                 req.prefill_pos = req.cached_prefix_tokens = matched_len; mx.clear_cache()
-                print(f"[rank0] PREFIX HIT req={req.req_id} <- req={matched_rid}: reused {matched_len}/{len(req.prompt_tokens)} tok", flush=True)
+                print(f"[rank0] PREFIX HIT req={req.req_id} <- req={matched_rid}: reused {matched_len}/{len(req.prompt_tokens)} tok ({req.effective_wire_mode})", flush=True)
                 self._tap_emit({"type": "prefix_hit", "req_id": req.req_id, "cached_tokens": matched_len, "new_tokens": len(req.prompt_tokens) - matched_len})
             except Exception as exc:
                 print(f"[rank0] Prefix restore failed ({exc}); cold prefill", flush=True)
                 self._reset_ring(matched_rid)
+                self._reset_ring(req.req_id)
                 req.prefill_pos = req.cached_prefix_tokens = req.mtp_hist_offset = 0
                 req.mtp_pending_hidden = None
                 req.cache0 = self.model.make_cache(); req.mtp_cache = self.model.make_mtp_cache() if req.use_mtp else None
@@ -493,8 +567,15 @@ class DistributedQwen4Coordinator:
                     waiting.popleft()
                     if not nxt.future.done(): nxt.loop.call_soon_threadsafe(nxt.future.cancel)
                     continue
-                act_toks = sum(len(r.prompt_tokens) + len(r.generated) for r in active.values())
-                need = len(nxt.prompt_tokens) + min(nxt.max_tokens, 2048)
+                act_toks = sum(len(r.prompt_tokens) + r.max_tokens + (r.draft_k if r.use_mtp else 0) for r in active.values())
+                need = len(nxt.prompt_tokens) + nxt.max_tokens + (nxt.draft_k if (self.load_mtp and nxt.draft_k > 0 and nxt.force_tokens is None) else 0)
+                if len(nxt.prompt_tokens) >= self.max_active_tokens:
+                    waiting.popleft()
+                    self._fail_request(nxt, ValueError(f"prompt_tokens={len(nxt.prompt_tokens)} exceeds max_active_tokens={self.max_active_tokens}"))
+                    continue
+                if not active and need > self.max_active_tokens:
+                    nxt.max_tokens = max(1, self.max_active_tokens - len(nxt.prompt_tokens) - (nxt.draft_k if (self.load_mtp and nxt.draft_k > 0) else 0))
+                    need = len(nxt.prompt_tokens) + nxt.max_tokens
                 if active and act_toks + need > self.max_active_tokens:
                     break
                 req = waiting.popleft(); self._admit_request(req, act_toks, need, len(active) + 1 + len(waiting)); active[req.req_id] = req
@@ -532,15 +613,15 @@ class DistributedQwen4Coordinator:
                 groups: Dict[tuple, List[Tuple[ActiveRequest, List[int]]]] = {}
                 totals: Dict[tuple, int] = {}
                 for r in active.values():
-                    if not r.prefill_done or r.finished or r.cancelled or r.pending_inject is not None: continue
+                    if not r.prefill_done or r.finished or r.cancelled or r.pending_inject is not None or (r.use_mtp and not r.fast_verify): continue
                     elen = (1 + len(r.pending_drafts or [])) if r.pending_anchor is not None else ((1 + max(1, int(r.draft_k))) if r.use_mtp else 1)
-                    gk = (elen, r.use_mtp and elen > 1, r.wire_int8, r.fast_verify)
+                    gk = (elen, r.use_mtp and elen > 1, r.effective_wire_mode, r.fast_verify)
                     totals[gk] = totals.get(gk, 0) + 1
                 for rid in list(active):
                     req = active[rid]
-                    if not req.prefill_done or req.finished or req.cancelled or req.busy or req.pending_anchor is None or req.pending_inject is not None: continue
+                    if not req.prefill_done or req.finished or req.cancelled or req.busy or req.pending_anchor is None or req.pending_inject is not None or (req.use_mtp and not req.fast_verify): continue
                     toks = [req.pending_anchor] + (req.pending_drafts or [])
-                    groups.setdefault((len(toks), req.use_mtp and len(toks) > 1, req.wire_int8, req.fast_verify), []).append((req, toks))
+                    groups.setdefault((len(toks), req.use_mtp and len(toks) > 1, req.effective_wire_mode, req.fast_verify), []).append((req, toks))
                 for gk, members in groups.items():
                     target_b = max(1, min(self.micro_batch_max, math.ceil(max(len(members), totals.get(gk, len(members))) / self.pipeline_slots)))
                     if target_b < 2: continue
@@ -554,7 +635,7 @@ class DistributedQwen4Coordinator:
                         for req, _ in chunk:
                             req.pending_anchor = req.pending_drafts = None; active[req.req_id] = active.pop(req.req_id)
                         try:
-                            in_flight_batches.append(self._send_batch_step(chunk, is_verify=gk[1], wire_int8=gk[2], fast_verify=gk[3]))
+                            in_flight_batches.append(self._send_batch_step(chunk, is_verify=gk[1], wire_mode=gk[2], fast_verify=gk[3]))
                         except Exception as exc:
                             print(f"[rank0] Batch dispatch error: {exc}", flush=True)
                             _abort_dispatch([r for r, _ in chunk], exc); break
@@ -852,7 +933,7 @@ class DistributedQwen4Coordinator:
                 else: req.loop_breaks += 1
                 if req.use_mtp and req.mtp_cache:
                     self._mtp_trim_to_hist(req)
-                    self.model.mtp_forward(acc_h, mx.array([acc_toks], dtype=mx.int32), req.mtp_cache, return_hidden=True, skip_head=True)
+                    self.model.mtp_prime_cache(acc_h, mx.array([acc_toks], dtype=mx.int32), req.mtp_cache)
                     req.mtp_hist_offset += len(acc_toks)
                 req.generated.extend(nudge); req.last_loop_break_pos = len(req.generated); self._emit_stream_delta(req)
                 print(f"[rank0] LOOP BREAKER ({reason}) req={req.req_id} @ gen={len(req.generated)}", flush=True)
@@ -883,7 +964,8 @@ class DistributedQwen4Coordinator:
 
         if req.parse_channels and req.snap0 is not None and 64 <= len(req.prompt_tokens) <= self._max_cached_prefix_tokens:
             self._prefix_cache[req.req_id] = {
-                "prompt_tokens": list(req.prompt_tokens), "cache0": req.cache0, "snap0": req.snap0,
+                "prompt_tokens": list(req.prompt_tokens), "wire_mode": req.effective_wire_mode,
+                "cache0": req.cache0, "snap0": req.snap0,
                 "mtp_cache": req.mtp_cache, "mtp_snap_offset": req.mtp_snap_offset,
                 "mtp_snap_pending_hidden": req.mtp_snap_pending_hidden, "tokens": len(req.prompt_tokens) + len(req.generated),
             }

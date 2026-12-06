@@ -233,7 +233,7 @@ def create_app(coord: Any) -> FastAPI:
         eff_max = max(1, min(int(req.max_tokens), MAX_CONTEXT_TOKENS - len(prompt_ids)))
         active_req, fut = coord.submit_generate(
             prompt_ids, max_tokens=eff_max, temperature=req.temperature, draft_k=req.draft_k,
-            min_cum_prob=req.min_cum_prob, wire_int8=req.wire_int8, prefill_chunk=max(1, int(req.prefill_chunk)),
+            min_cum_prob=req.min_cum_prob, wire_int8=req.wire_int8, prefill_chunk=max(1, min(int(req.prefill_chunk), 1024)),
             fast_verify=req.fast_verify, parse_channels=False, collect_logprobs=req.collect_logprobs, force_tokens=req.force_tokens,
         )
         try:

@@ -101,8 +101,8 @@ class ParallelPreadPLEStore:
         try:
             with open(tmp_path, "wb") as f:
                 f.write(struct.pack("!4sIIIII", b"PLES", self.row_count, self.row_width, self.cache_rows, n_filled, ev_ptr))
-                f.write(ids_copy.tobytes())
-                f.write(slab_copy.tobytes())
+                f.write(memoryview(ids_copy))
+                f.write(memoryview(slab_copy))
             os.replace(tmp_path, self._cache_path)
         except Exception:
             tmp_path.unlink(missing_ok=True)
@@ -129,9 +129,9 @@ class ParallelPreadPLEStore:
         bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
         return ((u32 + bias) >> np.uint32(16)).astype(np.uint16)
 
-    def _fetch_and_dequant(self, missing_ids: List[int]) -> np.ndarray:
+    def _fetch_and_dequant(self, missing_ids: List[int], allow_fanout: bool = True) -> np.ndarray:
         n_miss = len(missing_ids)
-        if n_miss <= 4 or self._workers == 1 or self._pool is None:
+        if not allow_fanout or n_miss <= 4 or self._workers == 1 or self._pool is None:
             fetched = self._pread_chunk(missing_ids)
         else:
             chunk_sz = max(1, (n_miss + self._workers - 1) // self._workers)
@@ -168,7 +168,7 @@ class ParallelPreadPLEStore:
 
         def _bg_warm(mids: List[int]) -> None:
             try:
-                deq = self._fetch_and_dequant(mids)
+                deq = self._fetch_and_dequant(mids, allow_fanout=False)
                 with self._lock:
                     for i, rid in enumerate(mids):
                         self._insert_locked(rid, deq[i])

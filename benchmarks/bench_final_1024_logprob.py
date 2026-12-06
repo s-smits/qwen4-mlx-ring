@@ -17,7 +17,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 URL = "http://127.0.0.1:8127"
 
@@ -259,17 +259,68 @@ def run_sustained_conc(n: int, max_tokens: int, draft_k: int, wire_int8: bool, p
     }
 
 
+def run_verify_k1_parity(
+    ref_path: Path,
+    wire_int8: bool,
+    k1_tokens: int = 128,
+    max_mean_diff: Optional[float] = None,
+    min_top1: float = 97.46,
+) -> Dict[str, Any]:
+    """Exercise live K=1 accept + reject/rollback paths and compare target logprobs against K=0."""
+    if max_mean_diff is None:
+        max_mean_diff = 0.0368 if wire_int8 else 0.015
+    ref = json.loads(ref_path.read_text())
+    prompt = ref["prompt"]
+    k1 = post("/bench", {
+        "prompt": prompt,
+        "max_tokens": k1_tokens,
+        "temperature": 0.0,
+        "draft_k": 1,
+        "min_cum_prob": 0.0,
+        "wire_int8": wire_int8,
+        "fast_verify": True,
+        "collect_logprobs": True,
+    })
+    toks = k1["tokens"]
+    acc_rate = float(k1.get("mtp_accept_rate", 0.0))
+    k0 = post("/bench", {
+        "prompt": prompt,
+        "max_tokens": len(toks),
+        "temperature": 0.0,
+        "draft_k": 0,
+        "min_cum_prob": 0.0,
+        "wire_int8": wire_int8,
+        "fast_verify": True,
+        "collect_logprobs": True,
+        "force_tokens": toks,
+    })
+    diffs = [abs(a - b) for a, b in zip(k1["token_logprobs"], k0["token_logprobs"])]
+    mean_d = statistics.mean(diffs)
+    max_d = max(diffs)
+    top1_eq = sum(1 for a, b in zip(k1["top1_tokens"], k0["top1_tokens"]) if a == b) / max(1, len(toks)) * 100.0
+    exercised = 0.0 < acc_rate < 1.0
+    ok = exercised and mean_d <= max_mean_diff and top1_eq >= min_top1
+    print(
+        f"\n=== K=1 SPECULATIVE VERIFY PARITY (n={len(toks)}, wire_int8={wire_int8}) ===\n"
+        f"  accept_rate={acc_rate*100:.1f}% (exercised_both={exercised}) | mean_abs_lp_diff={mean_d:.5f} | "
+        f"max={max_d:.5f} | top1_agree={top1_eq:.2f}% | [{'PASS' if ok else 'FAIL'}]",
+        flush=True,
+    )
+    return {"ok": ok, "n": len(toks), "accept_rate": acc_rate, "exercised_both": exercised, "mean_abs_lp_diff": mean_d, "max_abs_lp_diff": max_d, "top1_agree_pct": top1_eq}
+
+
 def main() -> None:
-    default_ref = str(Path(__file__).resolve().parent / "refs" / "qwen4_1024_k0_bf16_ref.json")
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["save-ref", "eval"], required=True)
-    ap.add_argument("--ref-file", type=str, default=default_ref)
+    ap.add_argument("--ref-file", type=str, default="/tmp/qwen4_1024_k0_bf16_ref.json")
     ap.add_argument("--tokens", type=int, default=1024)
     ap.add_argument("--concs", type=str, default="8")
     ap.add_argument("--prompt-tokens", type=int, default=0)
     ap.add_argument("--logprob-conc", type=int, default=5)
     ap.add_argument("--skip-conc", action="store_true")
     ap.add_argument("--skip-logprob", action="store_true")
+    ap.add_argument("--verify-k1", action="store_true", help="Also verify live K=1 accept+reject target logprobs vs K=0")
+    ap.add_argument("--k1-tokens", type=int, default=128)
     ap.add_argument("--draft-k", type=int, default=0)
     ap.add_argument("--wire-int8", action="store_true")
     ap.add_argument("--max-mean-lp-diff", type=float, default=0.0368)
@@ -292,6 +343,9 @@ def main() -> None:
             ref_p, args.wire_int8, 0, args.max_mean_lp_diff, args.min_top1_pct, args.logprob_conc,
             args.max_p95_lp_diff, args.max_ppl_delta,
         )
+    k1_res = None
+    if args.verify_k1:
+        k1_res = run_verify_k1_parity(ref_p, args.wire_int8, k1_tokens=args.k1_tokens)
     conc_res = []
     tps_ok = True
     if not args.skip_conc:
@@ -302,9 +356,9 @@ def main() -> None:
                 if args.min_tps > 0.0 and cr["true_cwin_tps"] < args.min_tps:
                     print(f"  [FAIL] true_cwin_tps={cr['true_cwin_tps']:.2f} < min_tps={args.min_tps:.2f}", flush=True)
                     tps_ok = False
-    Path(args.out_json).write_text(json.dumps({"logprob": lp_res, "conc": conc_res}, indent=2))
+    Path(args.out_json).write_text(json.dumps({"logprob": lp_res, "k1_parity": k1_res, "conc": conc_res}, indent=2))
     print(f"Wrote final verification -> {args.out_json}", flush=True)
-    if (lp_res is not None and not lp_res["ok"]) or not tps_ok:
+    if (lp_res is not None and not lp_res["ok"]) or (k1_res is not None and not k1_res["ok"]) or not tps_ok:
         sys.exit(1)
 
 

@@ -329,19 +329,25 @@ class Qwen4StageModel(nn.Module):
                         old_emb.close()
                     print(f"[rank{self.rank}] Bound interleaved PLE store ({self.ple_mode_label}, {inter_manifest})", flush=True)
             self._ple_emb_ref = emb.ngram_embedding
-            orig_call = emb.__call__
+            stage_ref = self
 
-            def _zero_sync_emb(input_ids: mx.array, cache: Optional[ArraysCache]):
-                pre = self._precomputed_ple_emb
-                if pre is not None:
-                    self._precomputed_ple_emb = None
-                    if cache is not None:
-                        ids64 = input_ids.astype(mx.int64)
-                        cache.update_window(3, mx.concatenate([emb._previous_context(ids64, cache), ids64], axis=-1), emb.context_len)
-                    return pre
-                return orig_call(input_ids, cache)
+            class _ZeroSyncPLEEmbedding(type(emb)):
+                def __call__(self_emb, input_ids: mx.array, cache: Optional[ArraysCache]):
+                    pre = stage_ref._precomputed_ple_emb
+                    if pre is not None:
+                        stage_ref._precomputed_ple_emb = None
+                        if pre.shape[:2] == input_ids.shape[:2]:
+                            if cache is not None:
+                                ids64 = input_ids.astype(mx.int64)
+                                cache.update_window(
+                                    3,
+                                    mx.concatenate([self_emb._previous_context(ids64, cache), ids64], axis=-1),
+                                    self_emb.context_len,
+                                )
+                            return pre
+                    return super().__call__(input_ids, cache)
 
-            emb.__call__ = _zero_sync_emb
+            emb.__class__ = _ZeroSyncPLEEmbedding
             self._ple_np_cfg = (
                 int(emb.ngram_size), int(emb.heads_per_ngram), int(emb.context_len), int(emb.eos_token_id),
                 [int(x) for x in np.array(emb.layer_multipliers).tolist()],
@@ -364,10 +370,16 @@ class Qwen4StageModel(nn.Module):
                 else:
                     c = QSAQuantizedKVCache(group_size=64, bits=self.kv_bits)
                 c.geometric_growth, c.step = False, 2048
+                c.index_step = 2048
+                if hasattr(c, "reserve_index_capacity"):
+                    c.reserve_index_capacity(2048)
                 out.append(c)
             else:
                 c = QSAKVCache()
                 c.geometric_growth, c.step = False, 2048
+                c.index_step = 2048
+                if hasattr(c, "reserve_index_capacity"):
+                    c.reserve_index_capacity(2048)
                 out.append(c)
         return out
 
@@ -381,6 +393,9 @@ class Qwen4StageModel(nn.Module):
         for _ in self.mtp.layers:
             c = QSAQuantizedKVCache(group_size=64, bits=8) if self.kv_bits > 0 else QSAKVCache()
             c.geometric_growth, c.step = False, 2048
+            c.index_step = 2048
+            if hasattr(c, "reserve_index_capacity"):
+                c.reserve_index_capacity(2048)
             out.append(c)
         return out
 
@@ -583,6 +598,32 @@ class Qwen4StageModel(nn.Module):
             mx.eval(logits, raw_hidden)
         return logits, raw_hidden, (time.perf_counter() - t0) * 1000.0, 0.0
 
+    def mtp_prime_cache(self, hidden_states: mx.array, next_token_ids: mx.array, mtp_cache: List[QSAKVCache]) -> None:
+        """Prime the single MTP QSA layer's KV + indexer cache without computing attention output or MoE MLP."""
+        if len(self.mtp.layers) != 1:
+            self.mtp_forward(hidden_states, next_token_ids, mtp_cache, return_hidden=False, skip_head=True)
+            return
+        h = self.mtp.fuse_inputs(self.embed_tokens(next_token_ids), hidden_states)
+        layer, cache = self.mtp.layers[0], mtp_cache[0]
+        mixed, _, _ = layer["attn_hyper_connection"](h, target_verify=False)
+        attn = layer["self_attn"]
+        indexer = attn.indexer
+        B, L, _ = mixed.shape
+        past_len = int(cache.offset)
+        text_pos, rot_pos = _split_text_mrope_positions(None, B, L, past_len)
+        keys = attn.k_norm(attn.k_proj(mixed).reshape(B, L, attn.num_key_value_heads, -1)).transpose(0, 2, 1, 3)
+        values = attn.v_proj(mixed).reshape(B, L, attn.num_key_value_heads, -1).transpose(0, 2, 1, 3)
+        _, keys = attn.rotary_emb.apply_rotary(keys, keys, rot_pos, unsqueeze_dim=1)
+        k_upd, v_upd = cache.update_and_fetch(keys, values)
+        idx_all = indexer.index_qk_proj(mixed).reshape(B, L, indexer.n_heads + indexer.kv_heads, indexer.head_dim)
+        cache.update_indexer(idx_all[:, :, indexer.n_heads :].squeeze(2), text_pos)
+        to_eval: List[Any] = [cache._index_keys, cache._index_position_ids]
+        if isinstance(k_upd, tuple):
+            to_eval.extend(k_upd); to_eval.extend(v_upd)
+        else:
+            to_eval.extend((k_upd, v_upd))
+        mx.eval(*to_eval)
+
     def mtp_forward(
         self, hidden_states: mx.array, next_token_ids: mx.array, mtp_cache: List[QSAKVCache],
         return_hidden: bool = False, return_timing: bool = False, skip_head: bool = False,
@@ -706,19 +747,24 @@ class Qwen4StageModel(nn.Module):
             cache.update_indexer(idx_k_all[b : b + 1], text_pos)
             is_quant = isinstance(cache, QSAQuantizedKVCache)
 
-            if ((past_len + 1) // indexer.compress_ratio) > indexer.block_topk:
+            start_is_sparse = ((past_len + 1) // indexer.compress_ratio) > indexer.block_topk
+            end_is_sparse = ((past_len + L) // indexer.compress_ratio) > indexer.block_topk
+            sdpa_mask: Any = "causal" if L > 1 else None
+            if end_is_sparse:
                 pooled = cache.pooled_indexer_keys(indexer.compress_ratio, indexer.k_layernorm, indexer._apply_rope, cache_tag=indexer)
                 iq_h = indexer._apply_rope(idx_q_all[b : b + 1], text_pos)
-                fused = (
-                    fused_sparse_quantized_qsa_rows(attn, queries, keys, values, gate, iq_h, pooled, cache, past_len)
-                    if is_quant
-                    else fused_sparse_bf16_qsa_rows(attn, queries, keys, values, gate, iq_h, pooled, past_len)
-                )
-                if fused is not None:
-                    gated_outs.append(fused)
-                    continue
+                if start_is_sparse:
+                    fused = (
+                        fused_sparse_quantized_qsa_rows(attn, queries, keys, values, gate, iq_h, pooled, cache, past_len)
+                        if is_quant
+                        else fused_sparse_bf16_qsa_rows(attn, queries, keys, values, gate, iq_h, pooled, past_len)
+                    )
+                    if fused is not None:
+                        gated_outs.append(fused)
+                        continue
+                key_len = int(keys[0].shape[2]) if is_quant else int(keys.shape[2])
+                sdpa_mask = indexer._pooled_selection_mask(iq_h, pooled, past_len, key_len)
 
-            sdpa_mask = "causal" if L > 1 else None
             if is_quant:
                 k_len = int(keys[0].shape[2])
                 dk = _dequant_prefix(keys, k_len, group_size=cache.group_size, bits=getattr(cache, "k_bits", cache.bits), dtype=queries.dtype)

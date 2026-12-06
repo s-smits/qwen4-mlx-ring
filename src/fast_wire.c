@@ -15,6 +15,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 static inline float fp16_to_f32(uint16_t h) {
     union { uint16_t u; _Float16 f; } v = { .u = h };
@@ -91,7 +92,17 @@ static inline void run_wire_chunks(size_t groups, void (^work)(size_t, size_t)) 
     });
 }
 
-void encode_wht5_g64(const uint16_t *in_bf16, size_t n_groups, uint8_t *out_q5, uint16_t *out_s16) {
+static inline uint16_t load_u16_unaligned(const void *p) {
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void store_u16_unaligned(void *p, uint16_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+void encode_wht5_g64(const uint16_t *in_bf16, size_t n_groups, uint8_t *out_q5, uint8_t *out_s16) {
     run_wire_chunks(n_groups, ^(size_t begin, size_t end) {
         float buf[64];
         for (size_t g = begin; g < end; ++g) {
@@ -99,7 +110,7 @@ void encode_wht5_g64(const uint16_t *in_bf16, size_t n_groups, uint8_t *out_q5, 
             fwht64(buf);
             float sc = max_abs_64(buf) / 15.0f;
             if (sc < 1e-8f) sc = 1e-8f;
-            out_s16[g] = f32_to_fp16(sc);
+            store_u16_unaligned(out_s16 + g * 2, f32_to_fp16(sc));
             float inv_sc = 1.0f / sc;
             uint8_t *dst = out_q5 + g * 40;
             for (int b = 0; b < 8; ++b) {
@@ -121,11 +132,11 @@ void encode_wht5_g64(const uint16_t *in_bf16, size_t n_groups, uint8_t *out_q5, 
     });
 }
 
-void decode_wht5_g64(const uint8_t *in_q5, const uint16_t *in_s16, size_t n_groups, uint16_t *out_bf16) {
+void decode_wht5_g64(const uint8_t *in_q5, const uint8_t *in_s16, size_t n_groups, uint16_t *out_bf16) {
     run_wire_chunks(n_groups, ^(size_t begin, size_t end) {
         float buf[64];
         for (size_t g = begin; g < end; ++g) {
-            float sc = fp16_to_f32(in_s16[g]);
+            float sc = fp16_to_f32(load_u16_unaligned(in_s16 + g * 2));
             const uint8_t *src = in_q5 + g * 40;
             for (int b = 0; b < 8; ++b) {
                 const uint8_t *s = src + b * 5;
@@ -142,7 +153,7 @@ void decode_wht5_g64(const uint8_t *in_q5, const uint16_t *in_s16, size_t n_grou
     });
 }
 
-void encode_wht6_g64(const uint16_t *in_bf16, size_t n_groups, uint8_t *out_q6, uint16_t *out_s16) {
+void encode_wht6_g64(const uint16_t *in_bf16, size_t n_groups, uint8_t *out_q6, uint8_t *out_s16) {
     run_wire_chunks(n_groups, ^(size_t begin, size_t end) {
         float buf[64];
         for (size_t g = begin; g < end; ++g) {
@@ -150,7 +161,7 @@ void encode_wht6_g64(const uint16_t *in_bf16, size_t n_groups, uint8_t *out_q6, 
             fwht64(buf);
             float sc = max_abs_64(buf) / 31.0f;
             if (sc < 1e-8f) sc = 1e-8f;
-            out_s16[g] = f32_to_fp16(sc);
+            store_u16_unaligned(out_s16 + g * 2, f32_to_fp16(sc));
             float inv_sc = 1.0f / sc;
             uint8_t *dst = out_q6 + g * 48;
             for (int b = 0; b < 16; ++b) {
@@ -170,11 +181,11 @@ void encode_wht6_g64(const uint16_t *in_bf16, size_t n_groups, uint8_t *out_q6, 
     });
 }
 
-void decode_wht6_g64(const uint8_t *in_q6, const uint16_t *in_s16, size_t n_groups, uint16_t *out_bf16) {
+void decode_wht6_g64(const uint8_t *in_q6, const uint8_t *in_s16, size_t n_groups, uint16_t *out_bf16) {
     run_wire_chunks(n_groups, ^(size_t begin, size_t end) {
         float buf[64];
         for (size_t g = begin; g < end; ++g) {
-            float sc = fp16_to_f32(in_s16[g]);
+            float sc = fp16_to_f32(load_u16_unaligned(in_s16 + g * 2));
             const uint8_t *src = in_q6 + g * 48;
             for (int b = 0; b < 16; ++b) {
                 const uint8_t *s = src + b * 3;
@@ -193,14 +204,14 @@ void decode_wht6_g64(const uint8_t *in_q6, const uint16_t *in_s16, size_t n_grou
     });
 }
 
-void encode_int8_g64(const uint16_t *in_bf16, size_t n_groups, int8_t *out_q8, uint16_t *out_s16) {
+void encode_int8_g64(const uint16_t *in_bf16, size_t n_groups, int8_t *out_q8, uint8_t *out_s16) {
     run_wire_chunks(n_groups, ^(size_t begin, size_t end) {
         float buf[64];
         for (size_t g = begin; g < end; ++g) {
             bf16_to_f32_64(in_bf16 + g * 64, buf);
             float sc = max_abs_64(buf) / 127.0f;
             if (sc < 1e-8f) sc = 1e-8f;
-            out_s16[g] = f32_to_fp16(sc);
+            store_u16_unaligned(out_s16 + g * 2, f32_to_fp16(sc));
             float inv_sc = 1.0f / sc;
             int8_t *dst = out_q8 + g * 64;
             for (int i = 0; i < 64; ++i) {
@@ -213,11 +224,11 @@ void encode_int8_g64(const uint16_t *in_bf16, size_t n_groups, int8_t *out_q8, u
     });
 }
 
-void decode_int8_g64(const int8_t *in_q8, const uint16_t *in_s16, size_t n_groups, uint16_t *out_bf16) {
+void decode_int8_g64(const int8_t *in_q8, const uint8_t *in_s16, size_t n_groups, uint16_t *out_bf16) {
     run_wire_chunks(n_groups, ^(size_t begin, size_t end) {
         float buf[64];
         for (size_t g = begin; g < end; ++g) {
-            float32x4_t vsc = vdupq_n_f32(fp16_to_f32(in_s16[g]));
+            float32x4_t vsc = vdupq_n_f32(fp16_to_f32(load_u16_unaligned(in_s16 + g * 2)));
             const int8_t *src = in_q8 + g * 64;
             for (int i = 0; i < 64; i += 8) {
                 int16x8_t v16 = vmovl_s8(vld1_s8(src + i));

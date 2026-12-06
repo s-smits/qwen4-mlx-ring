@@ -188,11 +188,11 @@ _ZINC_ROUTER_BF16_SRC = r"""
             float total = 0.0f;
             #pragma unroll
             for (uint j = 0u; j < 8u; ++j) total += sel_p[j];
-            const float inv = 1.0f / total;
+            const float denom = float(static_cast<OutT>(total));
             #pragma unroll
             for (uint j = 0u; j < 8u; ++j) {
                 out_inds[tok * 8u + j] = sel_i[j];
-                out_scores[tok * 8u + j] = float(static_cast<OutT>(sel_p[j] * inv));
+                out_scores[tok * 8u + j] = float(static_cast<OutT>(sel_p[j] / denom));
             }
         }
     }

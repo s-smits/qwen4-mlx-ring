@@ -36,10 +36,12 @@ MSG_STEP_BATCH = 6      # Batched heterogeneous-context decode step (B >= 2 shar
 
 # Header flags bitmask: bits 0..3 control flags, bits 4..6 wire mode ID (0..5)
 FLAG_VERIFY = 1 << 0
+FLAG_RESTORE_OK = 1 << 1
 FLAG_SAVE_PREFIX = 1 << 2
 FLAG_FAST_VERIFY = 1 << 3
 FLAG_WIRE_SHIFT = 4
 FLAG_WIRE_ANY = 0x07 << FLAG_WIRE_SHIFT
+MAX_FRAME_BYTES = 256 * 1024 * 1024  # Fail-closed outer frame bound (256 MiB)
 
 # Proven wire modes: mode -> (code_id, (hop1_r1, hop2_r2, hop3_r3))
 WIRE_MODES: Dict[str, Tuple[int, Tuple[str, str, str]]] = {
@@ -220,6 +222,8 @@ def send_msg(
 def recv_msg(sock: socket.socket) -> Tuple[int, int, int, int, int, bytes]:
     hdr = recv_exact(sock, _HDR_SIZE)
     msg_type, flags, req_id, step_id, aux, plen = struct.unpack(_HDR_FMT, hdr)
+    if plen > MAX_FRAME_BYTES:
+        raise ValueError(f"Wire frame length {plen} exceeds MAX_FRAME_BYTES={MAX_FRAME_BYTES}")
     return msg_type, flags, req_id, step_id, aux, recv_exact(sock, plen) if plen > 0 else b""
 
 
@@ -350,6 +354,29 @@ def pack_batch_payload(items: List[Tuple[int, int, int]], tensors_payload: bytes
     return b"".join(hdr)
 
 
+def pack_tokens_step_np(tokens: List[int], next_tokens: Optional[List[int]] = None) -> bytes:
+    """Pure-NumPy MSG_STEP packer for int32 `tokens` (+ optional `next_tokens`), zero MLX allocs."""
+    arr = np.asarray([tokens], dtype=np.int32)
+    raw = arr.tobytes()
+    n_t = 2 if next_tokens is not None else 1
+    parts = [
+        struct.pack("!HHH", n_t, 0, 6),
+        b"tokens",
+        struct.pack("!BBIII", DTYPE_INT32, 2, 1, int(arr.shape[1]), len(raw)),
+        raw,
+    ]
+    if next_tokens is not None:
+        narr = np.asarray([next_tokens], dtype=np.int32)
+        nraw = narr.tobytes()
+        parts.extend((
+            struct.pack("!H", 11),
+            b"next_tokens",
+            struct.pack("!BBIII", DTYPE_INT32, 2, 1, int(narr.shape[1]), len(nraw)),
+            nraw,
+        ))
+    return b"".join(parts)
+
+
 def pack_tokens_batch_np(items: List[Tuple[int, int, int]], tok_rows: List[List[int]]) -> bytes:
     """Pure-NumPy MSG_STEP_BATCH packer for int32 `tokens` (zero MLX allocation on Rank 0)."""
     arr = np.asarray(tok_rows, dtype=np.int32)
@@ -363,22 +390,39 @@ def pack_tokens_batch_np(items: List[Tuple[int, int, int]], tok_rows: List[List[
 
 def decode_tensor_np(buf: memoryview, offset: int) -> Tuple[Tuple[int, Tuple[int, ...], np.ndarray], int]:
     """Pure-NumPy / C-NEON decode (100% Metal-thread-safe for background TCP reader threads)."""
+    buf_len = len(buf)
+    if offset + 2 > buf_len:
+        raise ValueError("Truncated tensor header")
     code, ndim = struct.unpack_from("!BB", buf, offset)
     offset += 2
+    if ndim < 1 or ndim > 6 or offset + 4 * ndim > buf_len:
+        raise ValueError(f"Invalid tensor ndim={ndim} or truncated shape")
     shape = struct.unpack_from("!" + "I" * ndim, buf, offset)
     offset += 4 * ndim
+    n_elems = 1
+    for dim in shape:
+        n_elems *= int(dim)
+        if n_elems > MAX_FRAME_BYTES:
+            raise ValueError(f"Tensor shape {shape} exceeds bounds")
 
     codec_name = _CODE_TO_CODEC.get(code)
     if codec_name is not None:
-        _, _, _, use_wht, _, dec_fn = _CODECS[codec_name]
+        _, q_bpg, _, use_wht, _, dec_fn = _CODECS[codec_name]
+        if offset + 8 > buf_len:
+            raise ValueError("Truncated compressed tensor header")
         q_len, s_len = struct.unpack_from("!II", buf, offset)
         offset += 8
-        n_elems = int(np.prod(shape))
+        if len(shape) < 2 or shape[-1] == 0 or (shape[-1] % 64) != 0:
+            raise ValueError(f"Compressed tensor shape {shape} incompatible with group-64 codec")
+        ng = n_elems // 64
+        exp_q, exp_s = ng * q_bpg, ng * 2
+        if q_len != exp_q or s_len != exp_s or offset + q_len + s_len > buf_len:
+            raise ValueError(f"Compressed tensor length mismatch: got ({q_len},{s_len}) expected ({exp_q},{exp_s}) buf_rem={buf_len - offset}")
         if dec_fn is not None:
             q_np = np.frombuffer(buf[offset : offset + q_len], dtype=np.uint8)
-            s_np = np.frombuffer(buf[offset + q_len : offset + q_len + s_len], dtype=np.uint16)
+            s_np = np.frombuffer(buf[offset + q_len : offset + q_len + s_len], dtype=np.uint8)
             out_u16 = np.empty(shape, dtype=np.uint16)
-            dec_fn(q_np.ctypes.data_as(ctypes.c_void_p), s_np.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(n_elems // 64), out_u16.ctypes.data_as(ctypes.c_void_p))
+            dec_fn(q_np.ctypes.data_as(ctypes.c_void_p), s_np.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(ng), out_u16.ctypes.data_as(ctypes.c_void_p))
             return (DTYPE_BF16, shape, out_u16), offset + q_len + s_len
         q_raw = buf[offset : offset + q_len]
         s_f32 = np.frombuffer(buf[offset + q_len : offset + q_len + s_len], dtype=np.float16).astype(np.float32)
@@ -393,10 +437,17 @@ def decode_tensor_np(buf: memoryview, offset: int) -> Tuple[Tuple[int, Tuple[int
             x = x @ _get_wht64_np()
         return (DTYPE_BF16, shape, _f32_to_bf16_u16(x.reshape(shape))), offset + q_len + s_len
 
+    if offset + 4 > buf_len:
+        raise ValueError("Truncated raw tensor length")
     (dlen,) = struct.unpack_from("!I", buf, offset)
     offset += 4
-    raw = buf[offset : offset + dlen]
+    if code not in (DTYPE_BF16, DTYPE_INT32, DTYPE_FP32):
+        raise ValueError(f"Unsupported wire tensor dtype code={code}")
     np_dt = np.uint16 if code == DTYPE_BF16 else (np.int32 if code == DTYPE_INT32 else np.float32)
+    exp_dlen = n_elems * np.dtype(np_dt).itemsize
+    if dlen != exp_dlen or offset + dlen > buf_len:
+        raise ValueError(f"Raw tensor length mismatch: got {dlen} expected {exp_dlen} buf_rem={buf_len - offset}")
+    raw = buf[offset : offset + dlen]
     return (code, shape, np.frombuffer(raw, dtype=np_dt).reshape(shape).copy()), offset + dlen
 
 

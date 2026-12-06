@@ -43,6 +43,8 @@ Every optimization below is verified bit-exact (`max_diff = 0.0` / `rollback_dif
 | **Zero-copy paired-slot GDN state reuse + lazy rollback** | `src/stage_model.py` | Reuses paired-slot `ssm_state` & `conv_state` with lazy `conv_input` rollback (`rollback_diff = 0.0`) |
 | **Native ARM64 NEON SIMD + GCD wire codec** | `src/fast_wire.c` | `~24–35 µs` WHT-64 encode/decode; raising GCD threshold `256 → 1,024` groups cuts 4-thread contention `p99` by **`-38%`** |
 | **`TILE_T=4` Split-K Gather-SDPA sparse QSA** | `src/gathered_qkv.py` | **`54.91 tok/s`** at matched `2,445`-tok sparse QSA (`0.98–1.36 ms/layer` across `64k–132k`) |
+| **Zero-sync PLE + KV-only MTP prefill priming + NumPy token packing** | `src/stage_model.py`, `src/coordinator.py`, `src/protocol.py`, `src/ple_store.py` | Fixes Python class-level `__call__` dispatch for precomputed PLE rows, skips discarded MTP attention/MoE MLP during prefill, removes 128 MiB slab save copy, eliminates per-chunk MLX token allocations (`187.1 tok/s` single-stream `1 × 8k` prefill on 2.4 GHz Wi-Fi) |
+| **Linear `step=2048` QSA indexer + `RAM − 2,048 MiB` wired cap** | `src/stage_model.py`, `src/worker.py`, `src/coordinator.py`, `scripts/cluster_ctl.sh` | Calls `reserve_index_capacity(2048)` on all QSA/MTP caches (eliminating the `131,073 → 262,144` `+260 MiB` cliff) and sets `iogpu.wired_limit_mb` / `mx.set_wired_limit` uniformly to `RAM − 2,048 MiB` (`6,144 MiB` on 8 GB, `14,336 MiB` on 16 GB) |
 | **Stage balance (`9/14/9/8` split)** | `src/shard_qwen4.py` | `R0+MTP = 44.9 ms` (`34.0 + 10.9`), `R1 = 42.7 ms`, `R2 = 29.6 ms`, `R3 = 26.7 ms` |
 
 ### Physical Network Bottleneck
@@ -58,7 +60,12 @@ On 2.4 GHz `20 MHz` Wi-Fi (`~30 Mbps` / `3.7 MB/s` real TCP), `pure_wire` sits a
 | `53` (prior `wht5`, `10/14/8/8`, 1-socket) | `1,024` | `52.89 tok/s` | Whole-request wall: `50.38 tok/s`, GPU sum `152.8 ms`, `net = 120.5 ms` |
 | `4,087` (prior `wht5`, `10/14/8/8`) | `256` | `46.30 tok/s` | GPU sum `180.6 ms`, `net = 170.3 ms` |
 | `16,770` (prior `wht5`, `10/14/8/8`) | `256` | `42.47 tok/s` | `+1.5 ms` GPU vs `4.1k` (flat `O(1)`) |
-| **`63,757`** (`518,248` active tokens) | **`1,024`** | **`42.83 tok/s`** | Flat vs `16.8k`; swap delta `+137 / +141 MiB` on 8 GB nodes; prefill `75.9 min` |
+| **`63,757`** (`conc=8`, `518,248` active tokens) | **`1,024`** | **`42.83 tok/s`** | Flat vs `16.8k`; swap delta `+137 / +141 MiB` on 8 GB nodes; prefill `75.9 min` |
+| **`126,991`** (`conc=4`, `512,060` active tokens, `wht665`, `10/14/8/8`) | **`1,024`** | **`26.38 tok/s`** (sum dec) | `4/4` complete, zero OOM/stalls; `agg_prefill = 126.02 tok/s` (`67.2 min`), `78.98%` MTP accept, `peak RSS 3.60 / 3.80 GiB` on 8 GB nodes |
+
+Live `K=1` speculative verification parity (`--verify-k1`, `n=128`, exercising both accepted bonus-row logits and rejected rollback paths against teacher-forced `K=0` on the same generated sequence):
+- **Raw `bf16` wire (`wire_int8=False`):** `accept = 92.4%`, **`mean |Δlp| = 0.01085 nats`**, **`top-1 = 99.22%`** (`127/128`, **PASS**).
+- **`wht665` wire (`wire_int8=True`):** `accept = 91.0%`, **`mean |Δlp| = 0.01904 nats`**, **`top-1 = 98.44%`** (`126/128`, **PASS**).
 
 Concurrency scaling (`p=53`, `gen=256`, prior single-socket baseline): `conc=1: 8.48 tok/s`, `conc=2: 16.02 tok/s`, `conc=4: 32.30 tok/s`, `conc=8: 57.08 tok/s` (`6.73×`).
 
@@ -95,9 +102,9 @@ Every 8 GB survival gate runs `benchmarks/bench_8gb_soak.py` directly on an 8 GB
 Run on Rank 0 (with the cluster running via `./scripts/cluster_ctl.sh start`):
 
 ```bash
-# 1. Strict 4-metric 1,024-token logprob/PPL gate + sustained conc=8 throughput
+# 1. Strict 4-metric 1,024-token logprob/PPL gate + live K=1 parity + sustained conc=8 throughput
 ./.venv/bin/python benchmarks/bench_final_1024_logprob.py \
-  --mode eval --tokens 1024 --concs 8 --draft-k 1 --wire-int8 --min-tps 50.0
+  --mode eval --tokens 1024 --concs 8 --draft-k 1 --wire-int8 --verify-k1 --min-tps 50.0
 
 # 2. Concurrency scaling sweep (conc = 1, 2, 4, 8)
 ./.venv/bin/python benchmarks/bench_final_1024_logprob.py \
@@ -116,4 +123,6 @@ Run on Rank 0 (with the cluster running via `./scripts/cluster_ctl.sh start`):
 ./.venv/bin/python benchmarks/bench_8gb_soak.py \
   --rank 2 --kv-bits 4 --gathered-qkv --linear-growth --skip-climb --clone-conc \
   --conc 8 --conc-n 65536 --max-peak-gib 6.2 --max-swap-delta-mb 100
+# 6. Reusable VRAM & wired-cap calculator for any split / RAM / KV config
+python3 scripts/vram_calc.py --preset live-10-14-8-8 --conc 4 --prompt 130044 --gen 1028 --solve-max
 ```
