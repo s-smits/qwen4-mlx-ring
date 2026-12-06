@@ -22,8 +22,8 @@ KV_BITS="${KV_BITS:-8}"
 R2_KV_BITS="${R2_KV_BITS:-4}"
 R3_KV_BITS="${R3_KV_BITS:-8}"
 DRAFT_LM_HEAD_BITS="${DRAFT_LM_HEAD_BITS:-4}"
-MAX_CONCURRENCY="${MAX_CONCURRENCY:-16}"
-MAX_RING_INFLIGHT="${MAX_RING_INFLIGHT:-16}"
+MAX_CONCURRENCY="${MAX_CONCURRENCY:-20}"
+MAX_RING_INFLIGHT="${MAX_RING_INFLIGHT:-20}"
 MAX_ACTIVE_TOKENS="${MAX_ACTIVE_TOKENS:-540672}"
 PLE_INTERLEAVED="${PLE_INTERLEAVED:-1}"
 PLE_CACHE_ROWS="${PLE_CACHE_ROWS:-524288}"
@@ -89,7 +89,7 @@ case "$cmd" in
     ;;
 
   start)
-    EXTRA_COORD=" --fast-verify --compile-mlp --micro-batch-max 4 --pipeline-slots 4 --adaptive-k0-at 5 --batch-draft-k 1 --wire-mode $WIRE_MODE"
+    EXTRA_COORD=" --fast-verify --compile-mlp --micro-batch-max 4 --pipeline-slots 5 --adaptive-k0-at 5 --batch-draft-k 1 --wire-mode $WIRE_MODE"
     EXTRA_WORKER=" --compile-mlp --async-unpack"
     while [ "$#" -gt 0 ]; do
       case "$1" in

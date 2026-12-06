@@ -771,10 +771,13 @@ class Qwen4StageModel(nn.Module):
         return cno(out, z) if cno is not None else gdn.out_proj(gdn.norm(out, z).reshape(B, S, -1))
 
     @staticmethod
-    def _batched_qsa_decode_layer(attn: Any, mixed: mx.array, cache_list: List[Any]) -> mx.array:
+    def _batched_qsa_decode_layer(
+        attn: Any, mixed: mx.array, cache_list: List[Any], query_indices: Optional[List[int]] = None,
+    ) -> mx.array:
         from gathered_qkv import _dequant_prefix, fused_sparse_bf16_qsa_rows, fused_sparse_quantized_qsa_rows
 
         B, L, _ = mixed.shape
+        single_q = query_indices is not None and L > 1
         indexer = attn.indexer
         fq4 = getattr(attn, "_fused_qkvi", None)
         if fq4 is not None:
@@ -802,6 +805,19 @@ class Qwen4StageModel(nn.Module):
 
             start_is_sparse = ((past_len + 1) // indexer.compress_ratio) > indexer.block_topk
             end_is_sparse = ((past_len + L) // indexer.compress_ratio) > indexer.block_topk
+            if single_q and not end_is_sparse:
+                qi = int(query_indices[b])
+                k_end = past_len + qi + 1
+                q_sel = queries[:, :, qi : qi + 1, :]
+                g_sel = gate[:, qi : qi + 1, :]
+                if is_quant:
+                    dk = _dequant_prefix(keys, k_end, group_size=cache.group_size, bits=getattr(cache, "k_bits", cache.bits), dtype=queries.dtype)
+                    dv = _dequant_prefix(values, k_end, group_size=cache.group_size, bits=getattr(cache, "v_bits", cache.bits), dtype=queries.dtype)
+                    out_b = mx.fast.scaled_dot_product_attention(q_sel, dk, dv, scale=attn.scale, mask=None)
+                else:
+                    out_b = mx.fast.scaled_dot_product_attention(q_sel, keys[:, :, :k_end, :], values[:, :, :k_end, :], scale=attn.scale, mask=None)
+                gated_outs.append(out_b.transpose(0, 2, 1, 3).reshape(1, 1, -1) * mx.sigmoid(g_sel))
+                continue
             sdpa_mask: Any = "causal" if L > 1 else None
             if end_is_sparse:
                 pooled = cache.pooled_indexer_keys(indexer.compress_ratio, indexer.k_layernorm, indexer._apply_rope, cache_tag=indexer)
@@ -813,6 +829,9 @@ class Qwen4StageModel(nn.Module):
                         else fused_sparse_bf16_qsa_rows(attn, queries, keys, values, gate, iq_h, pooled, past_len)
                     )
                     if fused is not None:
+                        if single_q:
+                            qi = int(query_indices[b])
+                            fused = fused[:, qi : qi + 1, :]
                         gated_outs.append(fused)
                         continue
                 key_len = int(keys[0].shape[2]) if is_quant else int(keys.shape[2])
@@ -825,7 +844,11 @@ class Qwen4StageModel(nn.Module):
                 out_b = mx.fast.scaled_dot_product_attention(queries, dk, dv, scale=attn.scale, mask=sdpa_mask)
             else:
                 out_b = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=attn.scale, mask=sdpa_mask)
-            gated_outs.append(out_b.transpose(0, 2, 1, 3).reshape(1, L, -1) * mx.sigmoid(gate))
+            row_out = out_b.transpose(0, 2, 1, 3).reshape(1, L, -1) * mx.sigmoid(gate)
+            if single_q:
+                qi = int(query_indices[b])
+                row_out = row_out[:, qi : qi + 1, :]
+            gated_outs.append(row_out)
         return attn.o_proj(mx.concatenate(gated_outs, axis=0))
 
     def _run_layers_batch(
@@ -898,16 +921,31 @@ class Qwen4StageModel(nn.Module):
         skip_head: bool = False, last_indices: Optional[List[int]] = None, return_head_in: bool = False,
     ) -> Tuple[Optional[mx.array], mx.array]:
         h = self.mtp.fuse_inputs(self.embed_tokens(toks_b), hidden_b)
+        B_m, L_m = int(h.shape[0]), int(h.shape[1])
         defer, write = hc_fused.write_enabled(), None
+        slice_last = (len(self.mtp.layers) == 1) and (L_m > 1)
+        q_idxs = ([int(i) for i in last_indices] if last_indices is not None else [L_m - 1] * B_m) if slice_last else None
         for li, layer in enumerate(self.mtp.layers):
             mixed, hyper_in, inj = layer["attn_hyper_connection"](h, target_verify=False, write=write)
-            branch = self._batched_qsa_decode_layer(layer["self_attn"], mixed, [mc[li] for mc in mtp_caches])
+            branch = self._batched_qsa_decode_layer(layer["self_attn"], mixed, [mc[li] for mc in mtp_caches], query_indices=q_idxs)
+            if slice_last:
+                if last_indices is None:
+                    hyper_in = hyper_in[:, -1:, :]
+                    inj = inj[:, -1:, :]
+                else:
+                    idx_mx = mx.array(q_idxs, dtype=mx.int32)
+                    ar = mx.arange(B_m)
+                    hyper_in = hyper_in[ar, idx_mx, :][:, None, :]
+                    inj = inj[ar, idx_mx, :][:, None, :]
             mixed, hyper_in, inj = layer["mlp_hyper_connection"](hyper_in, target_verify=False, write=(branch, inj))
             branch = layer["mlp"](mixed)
             h, write = (hyper_in, (branch, inj)) if defer else (_hc_write(hyper_in, branch, inj), None)
         mtp_out, hc_hidden = self.mtp.hyper_connection_mixer(h, target_verify=False, write=write) if write is not None else (self.mtp.hyper_connection_mixer(h, target_verify=False), h)
         B = int(mtp_out.shape[0])
-        if last_indices is not None:
+        if slice_last:
+            head_in_2d = mx.contiguous(mtp_out[:, 0, :])
+            hc_hidden = hc_hidden[:, 0:1, :]
+        elif last_indices is not None:
             idx_mx = mx.array(last_indices, dtype=mx.int32)
             head_in_2d = mx.contiguous(mtp_out[mx.arange(B), idx_mx, :])
             hc_hidden = hc_hidden[mx.arange(B), idx_mx, :][:, None, :]

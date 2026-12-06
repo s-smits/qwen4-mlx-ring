@@ -509,13 +509,13 @@ static int compile_lut4_part(
                 @"        tensor<fp16, [1, %d, 1, 1]> sc%d = const()[name=string(\"sc%d\"), val=tensor<fp16, [1, %d, 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
                 @"        tensor<fp16, [%d, %d, 1, 1]> W%d = constexpr_lut_to_dense(indices=idx%d, lut=lut)[name=string(\"W%d\")];\n"
                 @"        tensor<fp16, [1, %d, 1, %d]> c%d = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=W%d, x=x)[name=string(\"c%d\")];\n"
-                @"        tensor<fp16, [1, %d, 1, %d]> y%d = mul(x=c%d, y=sc%d)[name=string(\"y%d\")];\n",
+                @"        tensor<fp16, [1, %d, 1, %d]> y%02d = mul(x=c%d, y=sc%d)[name=string(\"y%02d\")];\n",
                 chunk_cout, cin, k, k, chunk_cout, cin, (unsigned long long)off_idx[k],
                 chunk_cout, k, k, chunk_cout, (unsigned long long)off_sc[k],
                 chunk_cout, cin, k, k, k,
                 chunk_cout, seq, k, k, k,
                 chunk_cout, seq, k, k, k, k];
-            [rets addObject:[NSString stringWithFormat:@"y%d", k]];
+            [rets addObject:[NSString stringWithFormat:@"y%02d", k]];
         }
         [mil appendFormat:@"    } -> (%@);\n}\n", [rets componentsJoinedByString:@", "]];
 
@@ -601,7 +601,17 @@ void *ane_build_vocab_lut4(
     h->done_sem = dispatch_semaphore_create(0);
     atomic_init(&h->done_flag, 1);
 
-    // Try macOS 27+ fast single-conv 2-part layout first (e.g. 2 x 124,160 = 8.6ms total).
+    // 1) Try macOS 27+ single-conv full-vocab layout (1 x 248,320 = 7.35ms ANE, 0.8s compile).
+    if ((vocab_rows & 15) == 0 && vocab_rows <= 262144) {
+        if (compile_lut4_part(&h->parts[0], Cin, vocab_rows, 1, 32, 0, vocab_rows, idx_packed, lut16_f16, sc_f16)) {
+            h->n_parts = 1;
+            h->fast_path = 1;
+            if (out_fast_path) *out_fast_path = 1;
+            return (void *)h;
+        }
+    }
+
+    // 2) Try macOS 27+ 2-part single-conv layout (e.g. 2 x 124,160 = 7.90ms pipelined).
     int half_rows = (vocab_rows + 1) / 2;
     if ((half_rows & 15) == 0 && half_rows <= 131072) {
         if (compile_lut4_part(&h->parts[0], Cin, half_rows, 1, 32, 0, vocab_rows, idx_packed, lut16_f16, sc_f16)) {
@@ -615,7 +625,18 @@ void *ane_build_vocab_lut4(
         }
     }
 
-    // Fallback for macOS 15/26 (16k per-conv cap): N parts of 8 x 16,384 (131,072 rows/part).
+    // 3) Try macOS 15/26 single-dispatch 16-chunk layout (1 x 16x16,384 = 12.41ms ANE, 1 dispatch).
+    int total_16k = (vocab_rows + 16383) / 16384;
+    if (total_16k >= 1 && total_16k <= 16) {
+        if (compile_lut4_part(&h->parts[0], Cin, 16384, total_16k, 32, 0, vocab_rows, idx_packed, lut16_f16, sc_f16)) {
+            h->n_parts = 1;
+            h->fast_path = 0;
+            if (out_fast_path) *out_fast_path = 0;
+            return (void *)h;
+        }
+    }
+
+    // 4) Fallback for macOS 15/26: N parts of 8 x 16,384 (131,072 rows/part).
     int rows_per_part = 8 * 16384;
     int n_parts = (vocab_rows + rows_per_part - 1) / rows_per_part;
     if (n_parts > 4) {
@@ -639,6 +660,147 @@ void *ane_build_vocab_lut4(
     return (void *)h;
 }
 
+typedef struct {
+    float v[32];
+    int32_t idx[32];
+} AneVocabBest;
+
+static void scan_vocab_part_parallel(const AneVocabPart *pt, int vocab_rows, int seq, int n, AneVocabBest *out_b) {
+    int n_slices = (pt->n_chunks >= 4) ? pt->n_chunks : 8;
+    if (n_slices > 16) n_slices = 16;
+    AneVocabBest locals[16];
+    for (int s = 0; s < n_slices; s++) {
+        for (int t = 0; t < n; t++) {
+            locals[s].v[t] = -1e30f;
+            locals[s].idx[t] = 0;
+        }
+    }
+    AneVocabBest *locals_p = locals;
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    if (pt->n_chunks >= 4) {
+        dispatch_apply((size_t)pt->n_chunks, q, ^(size_t k) {
+            int r_base = pt->row_offset + (int)k * pt->chunk_cout;
+            int rows = vocab_rows - r_base;
+            if (rows <= 0) return;
+            if (rows > pt->chunk_cout) rows = pt->chunk_cout;
+            IOSurfaceLock(pt->ioOuts[k], kIOSurfaceLockReadOnly, NULL);
+            const _Float16 *src = (const _Float16 *)IOSurfaceGetBaseAddress(pt->ioOuts[k]);
+            if (n == 2) {
+                _Float16 bv0 = (_Float16)-65000.0f, bv1 = (_Float16)-65000.0f;
+                int32_t bi0 = r_base, bi1 = r_base;
+                for (int r = 0; r < rows; r++) {
+                    const _Float16 *rp = src + (size_t)r * (size_t)seq;
+                    _Float16 v0 = rp[0], v1 = rp[1];
+                    if (v0 > bv0) { bv0 = v0; bi0 = r_base + r; }
+                    if (v1 > bv1) { bv1 = v1; bi1 = r_base + r; }
+                }
+                locals_p[k].v[0] = (float)bv0; locals_p[k].idx[0] = bi0;
+                locals_p[k].v[1] = (float)bv1; locals_p[k].idx[1] = bi1;
+            } else if (n == 4) {
+                _Float16 bv0 = (_Float16)-65000.0f, bv1 = (_Float16)-65000.0f;
+                _Float16 bv2 = (_Float16)-65000.0f, bv3 = (_Float16)-65000.0f;
+                int32_t bi0 = r_base, bi1 = r_base, bi2 = r_base, bi3 = r_base;
+                for (int r = 0; r < rows; r++) {
+                    const _Float16 *rp = src + (size_t)r * (size_t)seq;
+                    _Float16 v0 = rp[0], v1 = rp[1], v2 = rp[2], v3 = rp[3];
+                    if (v0 > bv0) { bv0 = v0; bi0 = r_base + r; }
+                    if (v1 > bv1) { bv1 = v1; bi1 = r_base + r; }
+                    if (v2 > bv2) { bv2 = v2; bi2 = r_base + r; }
+                    if (v3 > bv3) { bv3 = v3; bi3 = r_base + r; }
+                }
+                locals_p[k].v[0] = (float)bv0; locals_p[k].idx[0] = bi0;
+                locals_p[k].v[1] = (float)bv1; locals_p[k].idx[1] = bi1;
+                locals_p[k].v[2] = (float)bv2; locals_p[k].idx[2] = bi2;
+                locals_p[k].v[3] = (float)bv3; locals_p[k].idx[3] = bi3;
+            } else {
+                _Float16 bv[32];
+                int32_t bi[32];
+                for (int t = 0; t < n; t++) { bv[t] = (_Float16)-65000.0f; bi[t] = r_base; }
+                for (int r = 0; r < rows; r++) {
+                    const _Float16 *rp = src + (size_t)r * (size_t)seq;
+                    for (int t = 0; t < n; t++) {
+                        _Float16 v = rp[t];
+                        if (v > bv[t]) { bv[t] = v; bi[t] = r_base + r; }
+                    }
+                }
+                for (int t = 0; t < n; t++) { locals_p[k].v[t] = (float)bv[t]; locals_p[k].idx[t] = bi[t]; }
+            }
+            IOSurfaceUnlock(pt->ioOuts[k], kIOSurfaceLockReadOnly, NULL);
+        });
+    } else {
+        for (int k = 0; k < pt->n_chunks; k++) {
+            int r_base = pt->row_offset + k * pt->chunk_cout;
+            int rows = vocab_rows - r_base;
+            if (rows <= 0) continue;
+            if (rows > pt->chunk_cout) rows = pt->chunk_cout;
+            IOSurfaceLock(pt->ioOuts[k], kIOSurfaceLockReadOnly, NULL);
+            const _Float16 *src = (const _Float16 *)IOSurfaceGetBaseAddress(pt->ioOuts[k]);
+            int per = (rows + n_slices - 1) / n_slices;
+            dispatch_apply((size_t)n_slices, q, ^(size_t s) {
+                int r0 = (int)s * per;
+                int r1 = r0 + per;
+                if (r1 > rows) r1 = rows;
+                if (r0 >= r1) return;
+                if (n == 2) {
+                    _Float16 bv0 = (_Float16)-65000.0f, bv1 = (_Float16)-65000.0f;
+                    int32_t bi0 = r_base + r0, bi1 = r_base + r0;
+                    for (int r = r0; r < r1; r++) {
+                        const _Float16 *rp = src + (size_t)r * (size_t)seq;
+                        _Float16 v0 = rp[0], v1 = rp[1];
+                        if (v0 > bv0) { bv0 = v0; bi0 = r_base + r; }
+                        if (v1 > bv1) { bv1 = v1; bi1 = r_base + r; }
+                    }
+                    if ((float)bv0 > locals_p[s].v[0]) { locals_p[s].v[0] = (float)bv0; locals_p[s].idx[0] = bi0; }
+                    if ((float)bv1 > locals_p[s].v[1]) { locals_p[s].v[1] = (float)bv1; locals_p[s].idx[1] = bi1; }
+                } else if (n == 4) {
+                    _Float16 bv0 = (_Float16)-65000.0f, bv1 = (_Float16)-65000.0f;
+                    _Float16 bv2 = (_Float16)-65000.0f, bv3 = (_Float16)-65000.0f;
+                    int32_t bi0 = r_base + r0, bi1 = r_base + r0, bi2 = r_base + r0, bi3 = r_base + r0;
+                    for (int r = r0; r < r1; r++) {
+                        const _Float16 *rp = src + (size_t)r * (size_t)seq;
+                        _Float16 v0 = rp[0], v1 = rp[1], v2 = rp[2], v3 = rp[3];
+                        if (v0 > bv0) { bv0 = v0; bi0 = r_base + r; }
+                        if (v1 > bv1) { bv1 = v1; bi1 = r_base + r; }
+                        if (v2 > bv2) { bv2 = v2; bi2 = r_base + r; }
+                        if (v3 > bv3) { bv3 = v3; bi3 = r_base + r; }
+                    }
+                    if ((float)bv0 > locals_p[s].v[0]) { locals_p[s].v[0] = (float)bv0; locals_p[s].idx[0] = bi0; }
+                    if ((float)bv1 > locals_p[s].v[1]) { locals_p[s].v[1] = (float)bv1; locals_p[s].idx[1] = bi1; }
+                    if ((float)bv2 > locals_p[s].v[2]) { locals_p[s].v[2] = (float)bv2; locals_p[s].idx[2] = bi2; }
+                    if ((float)bv3 > locals_p[s].v[3]) { locals_p[s].v[3] = (float)bv3; locals_p[s].idx[3] = bi3; }
+                } else {
+                    _Float16 bv[32];
+                    int32_t bi[32];
+                    for (int t = 0; t < n; t++) { bv[t] = (_Float16)-65000.0f; bi[t] = r_base + r0; }
+                    for (int r = r0; r < r1; r++) {
+                        const _Float16 *rp = src + (size_t)r * (size_t)seq;
+                        for (int t = 0; t < n; t++) {
+                            _Float16 v = rp[t];
+                            if (v > bv[t]) { bv[t] = v; bi[t] = r_base + r; }
+                        }
+                    }
+                    for (int t = 0; t < n; t++) {
+                        if ((float)bv[t] > locals_p[s].v[t]) { locals_p[s].v[t] = (float)bv[t]; locals_p[s].idx[t] = bi[t]; }
+                    }
+                }
+            });
+            IOSurfaceUnlock(pt->ioOuts[k], kIOSurfaceLockReadOnly, NULL);
+        }
+    }
+
+    for (int t = 0; t < n; t++) {
+        out_b->v[t] = -1e30f;
+        out_b->idx[t] = 0;
+        for (int s = 0; s < n_slices; s++) {
+            if (locals[s].v[t] > out_b->v[t]) {
+                out_b->v[t] = locals[s].v[t];
+                out_b->idx[t] = locals[s].idx[t];
+            }
+        }
+    }
+}
+
 int ane_vocab_argmax_async(void *vh, const uint16_t *x_bf16, int B) {
     AneVocabHandle *h = (AneVocabHandle *)vh;
     if (!h || !x_bf16 || B <= 0 || B > h->seq) return -1;
@@ -651,13 +813,13 @@ int ane_vocab_argmax_async(void *vh, const uint16_t *x_bf16, int B) {
         @autoreleasepool {
             int rc = 0;
             int n = h->pending_B;
-            float best_v[32];
-            int32_t best_i[32];
-            for (int t = 0; t < n; t++) {
-                best_v[t] = -1e30f;
-                best_i[t] = 0;
-            }
-            for (int p = 0; p < h->n_parts; p++) {
+            int np = h->n_parts;
+            AneVocabBest part_best[4];
+            AneVocabBest *pb_p = part_best;
+            dispatch_group_t grp = dispatch_group_create();
+            dispatch_queue_t scan_q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+
+            for (int p = 0; p < np; p++) {
                 AneVocabPart *pt = &h->parts[p];
                 id mdl = (__bridge id)pt->mdl;
                 id req = (__bridge id)pt->req;
@@ -668,46 +830,30 @@ int ane_vocab_argmax_async(void *vh, const uint16_t *x_bf16, int B) {
                     rc = -2;
                     break;
                 }
-                int seq = h->seq;
-                for (int k = 0; k < pt->n_chunks; k++) {
-                    int r_base = pt->row_offset + k * pt->chunk_cout;
-                    int rows = h->vocab_rows - r_base;
-                    if (rows <= 0) continue;
-                    if (rows > pt->chunk_cout) rows = pt->chunk_cout;
-                    IOSurfaceLock(pt->ioOuts[k], kIOSurfaceLockReadOnly, NULL);
-                    const _Float16 *src = (const _Float16 *)IOSurfaceGetBaseAddress(pt->ioOuts[k]);
-                    if (n == 2) {
-                        float bv0 = best_v[0], bv1 = best_v[1];
-                        int32_t bi0 = best_i[0], bi1 = best_i[1];
-                        for (int r = 0; r < rows; r++) {
-                            const _Float16 *rp = src + (size_t)r * (size_t)seq;
-                            float v0 = (float)rp[0], v1 = (float)rp[1];
-                            if (v0 > bv0) { bv0 = v0; bi0 = r_base + r; }
-                            if (v1 > bv1) { bv1 = v1; bi1 = r_base + r; }
-                        }
-                        best_v[0] = bv0; best_i[0] = bi0;
-                        best_v[1] = bv1; best_i[1] = bi1;
-                    } else if (n == 1) {
-                        float bv = best_v[0];
-                        int32_t bi = best_i[0];
-                        for (int r = 0; r < rows; r++) {
-                            float v = (float)src[(size_t)r * (size_t)seq];
-                            if (v > bv) { bv = v; bi = r_base + r; }
-                        }
-                        best_v[0] = bv; best_i[0] = bi;
-                    } else {
-                        for (int r = 0; r < rows; r++) {
-                            const _Float16 *rp = src + (size_t)r * (size_t)seq;
-                            for (int t = 0; t < n; t++) {
-                                float v = (float)rp[t];
-                                if (v > best_v[t]) { best_v[t] = v; best_i[t] = r_base + r; }
-                            }
-                        }
-                    }
-                    IOSurfaceUnlock(pt->ioOuts[k], kIOSurfaceLockReadOnly, NULL);
+                if (p + 1 < np) {
+                    int pp = p;
+                    dispatch_group_async(grp, scan_q, ^{
+                        scan_vocab_part_parallel(&h->parts[pp], h->vocab_rows, h->seq, n, &pb_p[pp]);
+                    });
+                } else {
+                    scan_vocab_part_parallel(pt, h->vocab_rows, h->seq, n, &pb_p[p]);
                 }
             }
-            for (int t = 0; t < n; t++) h->out_ids_buf[t] = best_i[t];
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+
+            if (rc == 0) {
+                for (int t = 0; t < n; t++) {
+                    float bv = -1e30f;
+                    int32_t bi = 0;
+                    for (int p = 0; p < np; p++) {
+                        if (part_best[p].v[t] > bv) {
+                            bv = part_best[p].v[t];
+                            bi = part_best[p].idx[t];
+                        }
+                    }
+                    h->out_ids_buf[t] = bi;
+                }
+            }
             h->async_rc = rc;
             atomic_store_explicit(&h->done_flag, 1, memory_order_release);
             dispatch_semaphore_signal(h->done_sem);

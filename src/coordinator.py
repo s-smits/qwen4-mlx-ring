@@ -184,6 +184,7 @@ class DistributedQwen4Coordinator:
         self._pl_hits_total = 0
         self._pl_out_buf = array.array("i", [0] * 8)
         self._net_ms_ema: float = 0.0
+        self._r0_q_ms_ema: float = 0.0
         self._ane_send_q: queue.Queue = queue.Queue()
         self._ane_send_done = threading.Event()
         self._ane_send_done.set()
@@ -564,7 +565,8 @@ class DistributedQwen4Coordinator:
             if eligible:
                 with self._cond:
                     has_q = bool(self._r3_batch_inbox)
-                use_ane_overlap = voc.should_overlap(has_q, self._net_ms_ema)
+                total_batches = len(in_flight) + len(in_flight_batches) + 1
+                use_ane_overlap = voc.should_overlap(has_q, self._net_ms_ema, self._r0_q_ms_ema, total_batches)
 
         if len(set(lens)) == 1:
             h_cat = mx.concatenate([h for _, _, h, _ in items], axis=0)
@@ -1151,6 +1153,7 @@ class DistributedQwen4Coordinator:
         base_st = self._build_stats((time.perf_counter() - bstep.t_send) * 1000.0, (time.perf_counter() - t_c0) * 1000.0, meta, r0_q_ms=r0_q_ms)
         net_now = float(base_st.get("net_ms", 0.0))
         self._net_ms_ema = net_now if self._net_ms_ema <= 0.0 else (0.8 * self._net_ms_ema + 0.2 * net_now)
+        self._r0_q_ms_ema = r0_q_ms if self._batch_cnt == 0 else (0.8 * self._r0_q_ms_ema + 0.2 * r0_q_ms)
         self._r0_q_sum += r0_q_ms; self._wire_sum += base_st["wire_ms"]; self._batch_cnt += 1
         if self._batch_cnt % 100 == 0:
             print(f"[rank0] batch#{self._batch_cnt}: r0_q={self._r0_q_sum/100:.1f}ms pure_wire={self._wire_sum/100:.1f}ms total_net={base_st['net_ms']:.1f}ms", flush=True)

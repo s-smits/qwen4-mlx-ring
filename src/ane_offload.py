@@ -367,7 +367,7 @@ class AneVocabDraft:
         self.vocab_rows = int(vocab_rows)
         self.cin = int(cin)
         self.is_fast_os = bool(fast_path)
-        self.mode_label = "2x124k" if fast_path else "2x8x16k"
+        self.mode_label = "1x248k" if fast_path else "1x16x16k"
         self.compile_s = float(compile_s)
         self.force = bool(force)
         self.calls = 0
@@ -376,14 +376,23 @@ class AneVocabDraft:
         self._out_buf = np.zeros((32,), dtype=np.int32)
         atexit.register(self.close)
 
-    def should_overlap(self, has_queued_batch: bool, net_ms_ema: float) -> bool:
+    def should_overlap(
+        self,
+        has_queued_batch: bool,
+        net_ms_ema: float,
+        r0_q_ms_ema: float = 0.0,
+        inflight_batches: int = 0,
+    ) -> bool:
         if not self._handle or not has_queued_batch:
             return False
         if self.force or self.is_fast_os:
             return True
-        # On macOS 15/26 (13.4 ms ANE vs 6.7 ms GPU), engage automatically on low-latency links
-        # (e.g. 1 GbE Ethernet, net < 35 ms) where Rank 0 service time is the cluster bottleneck.
-        return net_ms_ema > 0.0 and net_ms_ema < 35.0
+        # On macOS 15/26 (12.4 ms ANE vs 6.7-7.4 ms GPU), engage automatically on low-latency
+        # links (e.g. 1 GbE Ethernet, net < 35 ms) OR when Rank 0 is saturated (>=5 pipeline
+        # slots in flight or sustained Rank-0 inbox queueing >= 45 ms).
+        if net_ms_ema > 0.0 and net_ms_ema < 35.0:
+            return True
+        return inflight_batches >= 5 or r0_q_ms_ema >= 45.0
 
     def submit_argmax_async(self, head_in_2d: mx.array) -> bool:
         if not self._handle or self._in_flight:
