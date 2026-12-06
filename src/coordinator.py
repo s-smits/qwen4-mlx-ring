@@ -34,8 +34,8 @@ from protocol import (  # noqa: E402
     FLAG_FAST_VERIFY, FLAG_RESTORE_OK, FLAG_SAVE_PREFIX, FLAG_VERIFY, MSG_PING, MSG_PONG,
     MSG_RESET, MSG_RESTORE_PREFIX, MSG_STEP, MSG_STEP_BATCH, WIRE_MODES, connect_with_retry,
     encode_commit_aux, materialize_tensors_mx, pack_tokens_batch_np, pack_tokens_step_np,
-    recv_msg, send_msg, tune_socket, unpack_batch_payload, unpack_batch_payload_np,
-    unpack_tensors, unpack_tensors_np, wire_flag_for_mode,
+    read_swap_used_mb, recv_msg, send_msg, tune_socket, unpack_batch_payload,
+    unpack_batch_payload_np, unpack_tensors, unpack_tensors_np, wire_flag_for_mode,
 )
 from sampling import Qwen4StreamParser, TokenSampler  # noqa: E402
 from stage_model import Qwen4StageModel  # noqa: E402
@@ -136,8 +136,11 @@ class DistributedQwen4Coordinator:
         self._r3_inbox: Dict[Tuple[int, int], Tuple[Any, float]] = {}
         self._r3_batch_inbox: Dict[int, Tuple[Any, float]] = {}
         self._rank_peak_rss_gb: Dict[str, float] = {}
+        self._rank_swap_used_mb: Dict[str, float] = {}
         self._r1_ple_stats: Dict[str, Any] = {}
         self._pong_q: queue.Queue = queue.Queue()
+        self._ping_lock = threading.Lock()
+        self._ping_seq = 1
         self._restore_ack_q: queue.Queue = queue.Queue()
         self._cond = threading.Condition()
         self._r1_send_lock = threading.Lock()
@@ -256,11 +259,26 @@ class DistributedQwen4Coordinator:
                 raise
 
     def ping_ring(self, rounds: int = 3) -> List[float]:
-        out = []
-        for i in range(rounds):
-            t0 = time.perf_counter(); self._send_r1(MSG_PING, step_id=i, payload=b"ping")
-            out.append((self._pong_q.get(timeout=15.0)[2] - t0) * 1000.0)
-        return out
+        with self._ping_lock:
+            pid = self._ping_seq
+            self._ping_seq += 1
+            while True:
+                try: self._pong_q.get_nowait()
+                except queue.Empty: break
+            out = []
+            for i in range(rounds):
+                t0 = time.perf_counter()
+                self._send_r1(MSG_PING, req_id=pid, step_id=i, payload=b"ping")
+                deadline = t0 + 15.0
+                while True:
+                    rem = deadline - time.perf_counter()
+                    if rem <= 0:
+                        raise TimeoutError(f"Ring ping timed out (ping_id={pid}, round={i})")
+                    rid, sid, t_recv = self._pong_q.get(timeout=rem)
+                    if rid == pid and sid == i:
+                        out.append(max(0.0, (t_recv - t0) * 1000.0))
+                        break
+            return out
 
     def _reset_ring(self, req_id: int) -> None:
         if self._r1_sock is None:
@@ -765,9 +783,13 @@ class DistributedQwen4Coordinator:
 
     def _update_rank_telemetry(self, meta: Dict[str, float]) -> None:
         self._rank_peak_rss_gb["r0"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0**3), 3)
+        if (sw0 := read_swap_used_mb()) >= 0.0:
+            self._rank_swap_used_mb["r0"] = round(sw0, 1)
         for rk in ("r1", "r2", "r3"):
             if (v := meta.get(f"{rk}_peak_rss_gb")) is not None:
                 self._rank_peak_rss_gb[rk] = round(max(self._rank_peak_rss_gb.get(rk, 0.0), float(v)), 3)
+            if (sw := meta.get(f"{rk}_swap_used_mb")) is not None:
+                self._rank_swap_used_mb[rk] = round(float(sw), 1)
         if "ple_hits" in meta:
             self._r1_ple_stats = {"hits": int(meta["ple_hits"]), "misses": int(meta["ple_misses"]), "hit_rate": round(float(meta.get("ple_hit_rate", 0.0)), 4)}
 

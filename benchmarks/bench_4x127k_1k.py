@@ -122,6 +122,8 @@ def main() -> None:
     )
 
     t0 = time.perf_counter()
+    swap_start: dict[str, float] = dict(h0.get("rank_swap_used_mb") or {})
+    swap_peak: dict[str, float] = dict(swap_start)
 
     def run_one(i: int) -> dict:
         prompt_text, needle = prompts[i]
@@ -160,10 +162,15 @@ def main() -> None:
             try:
                 h = json.loads(urllib.request.urlopen(f"{args.url}/health", timeout=5).read())
                 rss = h.get("rank_peak_rss_gb") or {}
+                sw = h.get("rank_swap_used_mb") or {}
+                for rk, v in sw.items():
+                    if rk not in swap_start:
+                        swap_start[rk] = float(v)
+                    swap_peak[rk] = max(swap_peak.get(rk, float(v)), float(v))
                 print(
                     f"  [+{time.perf_counter()-t0:6.0f}s] active={h.get('active_requests')} "
                     f"active_toks={h.get('active_tokens',0):,} status={h.get('status')} "
-                    f"peak_rss={rss}",
+                    f"peak_rss={rss} swap_mb={sw}",
                     flush=True,
                 )
             except Exception as exc:
@@ -188,6 +195,11 @@ def main() -> None:
         cwin_toks, cwin_s, cwin_tps = 0, 0.0, 0.0
     needle_hits = sum(1 for r in results if r["needle_hit"])
     avg_k = lambda k: sum(r[k] for r in results) / len(results)
+    h_end = json.loads(urllib.request.urlopen(f"{args.url}/health", timeout=10).read())
+    swap_end = dict(h_end.get("rank_swap_used_mb") or {})
+    for rk, v in swap_end.items():
+        swap_peak[rk] = max(swap_peak.get(rk, float(v)), float(v))
+    swap_peak_delta = {rk: round(swap_peak[rk] - swap_start.get(rk, swap_peak[rk]), 1) for rk in sorted(swap_peak)}
     summary = {
         "conc": args.conc,
         "wire_mode": h0.get("wire_mode"),
@@ -199,6 +211,10 @@ def main() -> None:
         "true_cwin_tokens": cwin_toks,
         "true_cwin_s": round(cwin_s, 2),
         "sum_decode_tps": round(sum_dec_tps, 2),
+        "swap_start_mb": swap_start,
+        "swap_peak_mb": swap_peak,
+        "swap_end_mb": swap_end,
+        "swap_peak_delta_mb": swap_peak_delta,
         "needle_hits": f"{needle_hits}/{len(results)}",
         "avg_r0_ms": round(avg_k("avg_r0_gpu_ms"), 2),
         "avg_r1_ms": round(avg_k("avg_r1_gpu_ms"), 2),

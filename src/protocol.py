@@ -78,6 +78,25 @@ _HDR_SIZE = struct.calcsize(_HDR_FMT)
 _WHT64_NP: Optional[np.ndarray] = None
 
 
+_LIBC: Any = None
+
+
+def read_swap_used_mb() -> float:
+    """Read macOS vm.swapusage used MiB in ~5 us via sysctlbyname (zero subprocesses)."""
+    global _LIBC
+    try:
+        if _LIBC is None:
+            _LIBC = ctypes.CDLL(None)
+        buf = ctypes.create_string_buffer(64)
+        sz = ctypes.c_size_t(64)
+        if _LIBC.sysctlbyname(b"vm.swapusage", buf, ctypes.byref(sz), None, 0) == 0 and sz.value >= 24:
+            _tot, _avail, used = struct.unpack_from("QQQ", buf.raw, 0)
+            return used / 1048576.0
+    except Exception:
+        pass
+    return -1.0
+
+
 def wire_flag_for_mode(mode: str) -> int:
     cid = WIRE_MODES.get(mode, WIRE_MODES["wht665"])[0]
     return cid << FLAG_WIRE_SHIFT

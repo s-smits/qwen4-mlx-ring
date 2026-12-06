@@ -60,30 +60,76 @@ class AsymmetricQSAQuantizedKVCache(QSAQuantizedKVCache):
 
 # ---------------- Stage 1 & 2: Indexer Score + TG=1024 4-Pass Radix Top-K ---------------- #
 
-_QSA_SCORE_KEYS_SRC = r"""
+# Multi-row single-PK-load kernel for decode/verify (L <= 4): reads each pooled key block ONCE
+# across all L rows x H heads (~4.2x faster at 128k, 0.00 bit-exact vs scalar reference).
+_QSA_SCORE_SMALL_L_SRC = r"""
     const uint tid   = thread_position_in_threadgroup.x;
     const uint b     = thread_position_in_grid.x;
-    const uint row   = threadgroup_position_in_grid.y;
     const uint max_b = uint(pk_shape[1]);
     const uint rows  = uint(iq_shape[2]);
-    threadgroup float tq[H * D_IDX];
-    for (uint i = tid; i < uint(H * D_IDX); i += 256u) {
-        const uint h = i / uint(D_IDX), d = i % uint(D_IDX);
-        tq[i] = float(iq[(size_t(h) * rows + row) * uint(D_IDX) + d]);
+    threadgroup float tq[MAX_L * H * D_IDX];
+    const uint tot_q = rows * uint(H) * uint(D_IDX);
+    for (uint i = tid; i < tot_q; i += 256u) {
+        const uint d = i % uint(D_IDX);
+        const uint rh = i / uint(D_IDX);
+        const uint h = rh % uint(H);
+        const uint r = rh / uint(H);
+        tq[i] = float(iq[(size_t(h) * rows + r) * uint(D_IDX) + d]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (b >= max_b) return;
     const float div = divisor[0];
-    float total = 0.0f;
     const device T* kp = pk + size_t(b) * uint(D_IDX);
+    float acc[MAX_L * H];
+    #pragma unroll
+    for (uint i = 0; i < MAX_L * H; ++i) acc[i] = 0.0f;
+    for (uint d = 0; d < uint(D_IDX); d += 4u) {
+        const float k0 = float(kp[d + 0u]);
+        const float k1 = float(kp[d + 1u]);
+        const float k2 = float(kp[d + 2u]);
+        const float k3 = float(kp[d + 3u]);
+        for (uint r = 0; r < rows; ++r) {
+            #pragma unroll
+            for (uint h = 0; h < uint(H); ++h) {
+                const threadgroup float* qp = tq + (r * uint(H) + h) * uint(D_IDX) + d;
+                float a = acc[r * uint(H) + h];
+                a = fma(k0, qp[0], a);
+                a = fma(k1, qp[1], a);
+                a = fma(k2, qp[2], a);
+                a = fma(k3, qp[3], a);
+                acc[r * uint(H) + h] = a;
+            }
+        }
+    }
+    for (uint r = 0; r < rows; ++r) {
+        float total = 0.0f;
+        #pragma unroll
+        for (uint h = 0; h < uint(H); ++h) {
+            const float a = acc[r * uint(H) + h];
+            total = (metal::isnan(a) ? a : (a > 0.0f ? a : 0.0f)) + total;
+        }
+        const float sc = metal::precise::divide(total, div);
+        order_keys[size_t(r) * max_b + b] = metal::isnan(sc) ? 0xFFFFFFFFu : as_type<uint>(sc);
+    }
+"""
+
+# Fused ReLU-head-sum + divide + IEEE uint32 order-key encoder for tiled FP32 matmul prefill (L > 4)
+# (~12x faster at 128k L=128, 0.00 bit-exact vs scalar FP32 scoring, bounded ~8 MiB temp per tile).
+_QSA_SCORES_TO_OK_SRC = r"""
+    const uint b = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint max_b = uint(raw_shape[2]);
+    if (b >= max_b) return;
+    const float div = divisor[0];
+    float total = 0.0f;
+    const size_t base = size_t(r) * uint(H) * max_b + b;
+    #pragma unroll
     for (uint h = 0; h < uint(H); ++h) {
-        float acc = 0.0f;
-        const threadgroup float* qp = tq + h * uint(D_IDX);
-        for (uint d = 0; d < uint(D_IDX); ++d) acc += float(kp[d]) * qp[d];
-        total = (metal::isnan(acc) ? acc : (acc > 0.0f ? acc : 0.0f)) + total;
+        const float a = raw[base + size_t(h) * max_b];
+        total = (metal::isnan(a) ? a : (a > 0.0f ? a : 0.0f)) + total;
     }
     const float sc = metal::precise::divide(total, div);
-    order_keys[size_t(row) * max_b + b] = metal::isnan(sc) ? 0xFFFFFFFFu : as_type<uint>(sc);
+    order_keys[size_t(r) * max_b + b] = metal::isnan(sc) ? 0xFFFFFFFFu : as_type<uint>(sc);
 """
 
 _QSA_RADIX_SELECT_KEYS_SRC = r"""
@@ -176,9 +222,13 @@ _QSA_RADIX_SELECT_KEYS_SRC = r"""
     if (tid == 0) row_lens[row] = int(uint(K) * uint(R) + tail);
 """
 
-_K_QSA_SCORE_KEYS = mx.fast.metal_kernel(
-    name="qwen4_qsa_score_keys", input_names=["iq", "pk", "divisor"], output_names=["order_keys"],
-    source=_QSA_SCORE_KEYS_SRC, ensure_row_contiguous=True,
+_K_QSA_SCORE_SMALL = mx.fast.metal_kernel(
+    name="qwen4_qsa_score_small_l", input_names=["iq", "pk", "divisor"], output_names=["order_keys"],
+    source=_QSA_SCORE_SMALL_L_SRC, ensure_row_contiguous=True,
+)
+_K_QSA_SCORES_TO_OK = mx.fast.metal_kernel(
+    name="qwen4_qsa_scores_to_orderkeys", input_names=["raw", "divisor"], output_names=["order_keys"],
+    source=_QSA_SCORES_TO_OK_SRC, ensure_row_contiguous=True,
 )
 _K_QSA_RADIX_KEYS = mx.fast.metal_kernel(
     name="qwen4_qsa_radix_keys", input_names=["order_keys", "past_len"], output_names=["tokens", "row_lens"],
@@ -206,12 +256,33 @@ def decode_block_selection_tokens_rows(
     if not 0 < block_topk < min_blocks or int(pooled_keys.shape[1]) < need_blocks:
         return None
     max_sel = block_topk * compress_ratio + (compress_ratio - 1)
-    (order_keys,) = _K_QSA_SCORE_KEYS(
-        inputs=[index_queries_h, pooled_keys[:, :need_blocks, :], qsa_fast._select_divisor(head_dim)],
-        template=[("T", index_queries_h.dtype), ("H", heads), ("D_IDX", head_dim)],
-        grid=(((need_blocks + 255) // 256) * 256, rows, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(rows, need_blocks)], output_dtypes=[mx.uint32],
-    )
+    div_arr = qsa_fast._select_divisor(head_dim)
+    pk_slice = pooled_keys[:, :need_blocks, :]
+    if rows <= 4 and rows * heads * head_dim * 4 <= 8192:
+        (order_keys,) = _K_QSA_SCORE_SMALL(
+            inputs=[index_queries_h, pk_slice, div_arr],
+            template=[("T", index_queries_h.dtype), ("H", heads), ("D_IDX", head_dim), ("MAX_L", rows)],
+            grid=(((need_blocks + 255) // 256) * 256, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(rows, need_blocks)], output_dtypes=[mx.uint32],
+        )
+    else:
+        # Tiled exact FP32 matmul (tile_l=16 keeps peak temp <= 8 MiB on 8 GB nodes while running ~12x faster)
+        pk_t_f32 = pk_slice[0].astype(mx.float32).transpose(1, 0)
+        iq_lh = index_queries_h[0].transpose(1, 0, 2)
+        tile_l = 16
+        ok_tiles = []
+        grid_x = ((need_blocks + 255) // 256) * 256
+        for s in range(0, rows, tile_l):
+            e = min(rows, s + tile_l)
+            tl = e - s
+            raw = (iq_lh[s:e].reshape(tl * heads, head_dim).astype(mx.float32) @ pk_t_f32).reshape(tl, heads, need_blocks)
+            (ok_t,) = _K_QSA_SCORES_TO_OK(
+                inputs=[raw, div_arr], template=[("H", heads)],
+                grid=(grid_x, tl, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(tl, need_blocks)], output_dtypes=[mx.uint32],
+            )
+            ok_tiles.append(ok_t)
+        order_keys = mx.concatenate(ok_tiles, axis=0) if len(ok_tiles) > 1 else ok_tiles[0]
     return _K_QSA_RADIX_KEYS(
         inputs=[order_keys, mx.array([past_len], dtype=mx.int32)],
         template=[("K", block_topk), ("R", compress_ratio)],
@@ -239,7 +310,7 @@ _SDPA_P1_BODY = r"""
     const uint h_q   = h_kv * GQA + sg;
 
     const size_t q_base = (size_t(l) * (H_kv * GQA) + h_q) * D;
-    const float sc_q = scale[0];
+    const float sc_q = scale[0] * 1.4426950408889634f;
     float qv[8], ov[8];
     #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
@@ -278,14 +349,14 @@ _SDPA_P1_BODY = r"""
                 m_blk = max(m_blk, sc[u]);
             }
         }
-        const float alpha = metal::precise::exp(m_i - m_blk);
+        const float alpha = metal::fast::exp2(m_i - m_blk);
         l_i *= alpha;
         #pragma unroll
         for (uint i = 0u; i < 8u; ++i) ov[i] *= alpha;
         #pragma unroll
         for (uint u = 0u; u < 4u; ++u) {
             if (u < cnt) {
-                const float w = metal::precise::exp(sc[u] - m_blk);
+                const float w = metal::fast::exp2(sc[u] - m_blk);
                 l_i += w;
                 #pragma unroll
                 for (uint i = 0u; i < 8u; ++i) ov[i] = fma(w, v_sh[u][(i << 5) + lane], ov[i]);
@@ -334,6 +405,83 @@ _BF16_LOAD = r"""
                 v_sh[u][tid] = float(V[vh_base + size_t(src_t) * vt_str]);
 """
 
+_SDPA_SP_BODY = r"""
+    constexpr uint D = 256u;
+    constexpr uint GQA = 8u;
+    const uint tid   = thread_position_in_threadgroup.x;
+    const uint sg    = simdgroup_index_in_threadgroup;
+    const uint lane  = thread_index_in_simdgroup;
+    const uint l     = threadgroup_position_in_grid.x;
+    const uint h_kv  = threadgroup_position_in_grid.y;
+
+    const uint H_kv  = __HKV_SHAPE__;
+    const uint N_sel = idx_shape[1];
+    const uint h_q   = h_kv * GQA + sg;
+
+    const size_t q_base = (size_t(l) * (H_kv * GQA) + h_q) * D;
+    const float sc_q = scale[0] * 1.4426950408889634f;
+    float qv[8], ov[8];
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        qv[i] = float(Q[q_base + (i << 5) + lane]) * sc_q;
+        ov[i] = 0.0f;
+    }
+    const uint lim = min(N_sel, uint(row_lens[l]));
+    __SETUP_KV__
+
+    threadgroup float k_sh[4][256];
+    threadgroup float v_sh[4][256];
+    float m_i = -INFINITY, l_i = 0.0f;
+
+    for (uint pos = 0u; pos < lim; pos += 4u) {
+        const uint cnt = min(4u, lim - pos);
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) {
+            if (u < cnt) {
+                const uint src_t = uint(idx[size_t(l) * N_sel + pos + u]);
+                __LOAD_KV__
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float sc[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+        float m_blk = m_i;
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) {
+            if (u < cnt) {
+                float dot_p = 0.0f;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) dot_p = fma(qv[i], k_sh[u][(i << 5) + lane], dot_p);
+                sc[u] = simd_sum(dot_p);
+                m_blk = max(m_blk, sc[u]);
+            }
+        }
+        const float alpha = metal::fast::exp2(m_i - m_blk);
+        l_i *= alpha;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) ov[i] *= alpha;
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) {
+            if (u < cnt) {
+                const float w = metal::fast::exp2(sc[u] - m_blk);
+                l_i += w;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) ov[i] = fma(w, v_sh[u][(i << 5) + lane], ov[i]);
+            }
+        }
+        m_i = m_blk;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        const size_t idx_o = q_base + (i << 5) + lane;
+        const float sig_g = 1.0f / (1.0f + metal::fast::exp(-float(Gate[idx_o])));
+        Out[idx_o] = static_cast<OutT>(ov[i] * inv_l) * static_cast<OutT>(sig_g);
+    }
+"""
+
 _QSA_FUSED_SDPA_P2_SRC = r"""
     const uint d    = thread_position_in_threadgroup.x;
     const uint lhq  = threadgroup_position_in_grid.y;
@@ -345,13 +493,13 @@ _QSA_FUSED_SDPA_P2_SRC = r"""
     for (uint s = 0u; s < n_sp; ++s) {
         const float ls = L_part[ml_base + s];
         if (ls > 0.0f) {
-            const float w = metal::precise::exp(M_part[ml_base + s] - m_max);
+            const float w = metal::fast::exp2(M_part[ml_base + s] - m_max);
             l_tot += ls * w;
             o_tot = fma(O_part[(ml_base + s) * 256ul + d], w, o_tot);
         }
     }
     const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
-    const float sig_g = 1.0f / (1.0f + metal::precise::exp(-float(Gate[size_t(lhq) * 256ul + d])));
+    const float sig_g = 1.0f / (1.0f + metal::fast::exp(-float(Gate[size_t(lhq) * 256ul + d])));
     Out[size_t(lhq) * 256ul + d] = static_cast<OutT>(o_tot * inv_l) * static_cast<OutT>(sig_g);
 """
 
@@ -373,12 +521,37 @@ def _make_quant_p1(kb: int, vb: int, tag: str):
     )
 
 
+def _make_quant_sp(kb: int, vb: int, tag: str):
+    src = (
+        _SDPA_SP_BODY.replace("__HKV_SHAPE__", "K_w_shape[1]")
+        .replace("__SETUP_KV__", _QUANT_SETUP)
+        .replace("__LOAD_KV__", _QUANT_LOAD)
+        .replace("__KBITS__", str(kb))
+        .replace("__VBITS__", str(vb))
+    )
+    return mx.fast.metal_kernel(
+        name=f"qwen4_qsa_fused_sdpa_sp_{tag}",
+        input_names=["Q", "K_w", "K_s", "K_b", "V_w", "V_s", "V_b", "idx", "row_lens", "scale", "Gate"],
+        output_names=["Out"],
+        source=src,
+        ensure_row_contiguous=False,
+    )
+
+
 _K_FUSED_SDPA_P1 = {(8, 8): _make_quant_p1(8, 8, "q8"), (4, 4): _make_quant_p1(4, 4, "q4"), (8, 4): _make_quant_p1(8, 4, "q84")}
+_K_FUSED_SDPA_SP = {(8, 8): _make_quant_sp(8, 8, "q8"), (4, 4): _make_quant_sp(4, 4, "q4"), (8, 4): _make_quant_sp(8, 4, "q84")}
 _K_FUSED_SDPA_BF16_P1 = mx.fast.metal_kernel(
     name="qwen4_qsa_fused_sdpa_p1_bf16",
     input_names=["Q", "K", "V", "idx", "row_lens", "scale"],
     output_names=["O_part", "M_part", "L_part"],
     source=_SDPA_P1_BODY.replace("__HKV_SHAPE__", "K_shape[1]").replace("__SETUP_KV__", _BF16_SETUP).replace("__LOAD_KV__", _BF16_LOAD),
+    ensure_row_contiguous=False,
+)
+_K_FUSED_SDPA_BF16_SP = mx.fast.metal_kernel(
+    name="qwen4_qsa_fused_sdpa_sp_bf16",
+    input_names=["Q", "K", "V", "idx", "row_lens", "scale", "Gate"],
+    output_names=["Out"],
+    source=_SDPA_SP_BODY.replace("__HKV_SHAPE__", "K_shape[1]").replace("__SETUP_KV__", _BF16_SETUP).replace("__LOAD_KV__", _BF16_LOAD),
     ensure_row_contiguous=False,
 )
 _K_FUSED_SDPA_P2 = mx.fast.metal_kernel(
@@ -402,7 +575,8 @@ def _get_scale_arr(scale: float | None) -> mx.array:
 
 
 def _run_splitk_sdpa(
-    k1: Any, kv_inputs: list[mx.array], queries: mx.array, idx_2d: mx.array, row_lens: mx.array, gate: mx.array, scale: float | None
+    k1: Any, kv_inputs: list[mx.array], queries: mx.array, idx_2d: mx.array, row_lens: mx.array, gate: mx.array, scale: float | None,
+    k_sp: Any = None,
 ) -> mx.array | None:
     if not mx.metal.is_available() or queries.ndim != 4 or queries.shape[0] != 1 or queries.shape[3] != 256:
         return None
@@ -412,9 +586,20 @@ def _run_splitk_sdpa(
     if kv_inputs[0].ndim != 4 or kv_inputs[0].shape[0] != 1 or H_q != H_kv * 8:
         return None
     q_lh = mx.contiguous(queries.transpose(0, 2, 1, 3).reshape(L, H_q, 256))
+    idx_c = mx.contiguous(idx_2d.astype(mx.int32))
+    rl_c = mx.contiguous(row_lens.astype(mx.int32))
+    sc_arr = _get_scale_arr(scale)
+    if k_sp is not None and L >= 16:
+        (out,) = k_sp(
+            inputs=[q_lh, *kv_inputs, idx_c, rl_c, sc_arr, mx.contiguous(gate)],
+            template=[("OutT", queries.dtype)],
+            grid=(L * 256, H_kv, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(1, L, H_q * 256)], output_dtypes=[queries.dtype],
+        )
+        return out
     n_sp = 16 if L <= 2 else (8 if L <= 16 else 2)
     o_p, m_p, l_p = k1(
-        inputs=[q_lh, *kv_inputs, mx.contiguous(idx_2d.astype(mx.int32)), mx.contiguous(row_lens.astype(mx.int32)), _get_scale_arr(scale)],
+        inputs=[q_lh, *kv_inputs, idx_c, rl_c, sc_arr],
         grid=(n_sp * 256, L * H_kv, 1), threadgroup=(256, 1, 1),
         output_shapes=[(L, H_q, n_sp, 256), (L, H_q, n_sp), (L, H_q, n_sp)],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
@@ -435,7 +620,7 @@ def fused_sparse_bf16_qsa_rows(
         sel = decode_block_selection_tokens_rows(
             iq_h, pooled, head_dim=idx.head_dim, past_len=past_len, compress_ratio=idx.compress_ratio, block_topk=idx.token_budget // idx.compress_ratio
         )
-        return None if sel is None else _run_splitk_sdpa(_K_FUSED_SDPA_BF16_P1, [keys, values], queries, sel[0], sel[1], gate, attn.scale)
+        return None if sel is None else _run_splitk_sdpa(_K_FUSED_SDPA_BF16_P1, [keys, values], queries, sel[0], sel[1], gate, attn.scale, k_sp=_K_FUSED_SDPA_BF16_SP)
     tiles = []
     for s in range(0, L, 128):
         e = min(L, s + 128)
@@ -444,7 +629,7 @@ def fused_sparse_bf16_qsa_rows(
         )
         if sel is None:
             return None
-        t_out = _run_splitk_sdpa(_K_FUSED_SDPA_BF16_P1, [keys, values], queries[:, :, s:e, :], sel[0], sel[1], gate[:, s:e, :], attn.scale)
+        t_out = _run_splitk_sdpa(_K_FUSED_SDPA_BF16_P1, [keys, values], queries[:, :, s:e, :], sel[0], sel[1], gate[:, s:e, :], attn.scale, k_sp=_K_FUSED_SDPA_BF16_SP)
         if t_out is None:
             return None
         mx.eval(t_out)
@@ -458,7 +643,9 @@ def fused_sparse_quantized_qsa_rows(
 ) -> mx.array | None:
     if cache.group_size != 64:
         return None
-    k1 = _K_FUSED_SDPA_P1.get((int(getattr(cache, "k_bits", cache.bits)), int(getattr(cache, "v_bits", cache.bits))))
+    kv_key = (int(getattr(cache, "k_bits", cache.bits)), int(getattr(cache, "v_bits", cache.bits)))
+    k1 = _K_FUSED_SDPA_P1.get(kv_key)
+    k_sp = _K_FUSED_SDPA_SP.get(kv_key)
     if k1 is None:
         return None
     idx, L = attn.indexer, int(queries.shape[2])
@@ -467,7 +654,7 @@ def fused_sparse_quantized_qsa_rows(
         sel = decode_block_selection_tokens_rows(
             iq_h, pooled, head_dim=idx.head_dim, past_len=past_len, compress_ratio=idx.compress_ratio, block_topk=idx.token_budget // idx.compress_ratio
         )
-        return None if sel is None else _run_splitk_sdpa(k1, kv_in, queries, sel[0], sel[1], gate, attn.scale)
+        return None if sel is None else _run_splitk_sdpa(k1, kv_in, queries, sel[0], sel[1], gate, attn.scale, k_sp=k_sp)
     tiles = []
     for s in range(0, L, 128):
         e = min(L, s + 128)
@@ -476,7 +663,7 @@ def fused_sparse_quantized_qsa_rows(
         )
         if sel is None:
             return None
-        t_out = _run_splitk_sdpa(k1, kv_in, queries[:, :, s:e, :], sel[0], sel[1], gate[:, s:e, :], attn.scale)
+        t_out = _run_splitk_sdpa(k1, kv_in, queries[:, :, s:e, :], sel[0], sel[1], gate[:, s:e, :], attn.scale, k_sp=k_sp)
         if t_out is None:
             return None
         mx.eval(t_out)

@@ -29,8 +29,8 @@ from protocol import (  # noqa: E402
     FLAG_FAST_VERIFY, FLAG_RESTORE_OK, FLAG_SAVE_PREFIX, FLAG_VERIFY, FLAG_WIRE_ANY,
     MSG_PING, MSG_PONG, MSG_RESET, MSG_RESTORE_PREFIX, MSG_STEP, MSG_STEP_BATCH,
     connect_with_retry, decode_commit_aux, materialize_tensors_mx, pack_h_bf16_cpu,
-    recv_msg, send_msg, tune_socket, unpack_batch_payload, unpack_batch_payload_np,
-    unpack_tensors, unpack_tensors_np, wire_mode_from_flags,
+    read_swap_used_mb, recv_msg, send_msg, tune_socket, unpack_batch_payload,
+    unpack_batch_payload_np, unpack_tensors, unpack_tensors_np, wire_mode_from_flags,
 )
 from stage_model import Qwen4StageModel  # noqa: E402
 
@@ -253,6 +253,7 @@ def run_worker(
     caches_by_req: Dict[int, list] = {}
     pending_tx: Dict[int, Tuple[Any, int]] = {}
     prefix_snaps: Dict[int, list] = {}
+    last_swap_sample = [0.0, -1.0]
 
     def get_cache(rid: int) -> list:
         if (c := caches_by_req.get(rid)) is None:
@@ -279,6 +280,12 @@ def run_worker(
         meta[f"r{rank}_gpu_ms"] = (time.perf_counter() - t_g0) * 1000.0
         if batch_items is not None or int(h_out.shape[1]) >= 64 or (step_id & 7) == 0:
             meta[f"r{rank}_peak_rss_gb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0**3)
+            now_s = time.perf_counter()
+            if now_s - last_swap_sample[0] >= 2.0 or last_swap_sample[1] < 0.0:
+                last_swap_sample[0] = now_s
+                last_swap_sample[1] = read_swap_used_mb()
+            if last_swap_sample[1] >= 0.0:
+                meta[f"r{rank}_swap_used_mb"] = last_swap_sample[1]
             if model.has_ple and "hits" in (pstats := model.ple_cache_stats()):
                 meta["ple_hits"], meta["ple_misses"], meta["ple_hit_rate"] = float(pstats["hits"]), float(pstats["misses"]), float(pstats["hit_rate"])
         h_u16_mx = h_out.view(mx.uint16)

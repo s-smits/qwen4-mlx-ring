@@ -94,7 +94,11 @@ def create_app(coord: Any) -> FastAPI:
             "mtp_loaded": coord.load_mtp,
             "draft_lm_head_bits": coord.draft_lm_head_bits,
             "kv_bits": coord.kv_bits,
-            "ple_mode": coord.model.ple_mode_label if coord.model is not None else "unknown",
+            "ple_mode": (
+                coord.model.ple_mode_label
+                if (coord.model is not None and coord.model.ple_mode_label != "none")
+                else (f"interleaved_pread16_lru_{coord.ple_cache_rows}" if coord.ple_interleaved else "mmap")
+            ),
             "ple_cache_stats": dict(coord._r1_ple_stats),
             "max_concurrency": coord.max_concurrency,
             "max_ring_inflight": coord.max_ring_inflight,
@@ -104,6 +108,7 @@ def create_app(coord: Any) -> FastAPI:
             "cached_prefixes": len(coord._prefix_cache),
             "streaming": True,
             "rank_peak_rss_gb": dict(coord._rank_peak_rss_gb),
+            "rank_swap_used_mb": dict(coord._rank_swap_used_mb),
             "ring_ping_ms": [round(x, 2) for x in rtts],
         }
 
