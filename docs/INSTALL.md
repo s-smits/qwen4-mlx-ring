@@ -5,11 +5,11 @@ This guide walks through setting up a 4-node Apple Silicon MLX ring for `mlx-com
 ## 1. Hardware & OS Requirements
 
 - **4 Apple Silicon Macs** (tested on M1 MacBook Airs; works on M1/M2/M3/M4):
-  - **Rank 0 (`16 GB+` RAM, `>= 10 GB` free disk):** Coordinator HTTP API, coda layers (`31–39` in `9/14/9/8` or `30–39` in `10/14/8/8`), `lm_head`, MTP head.
-  - **Rank 1 (`16 GB+` RAM, `>= 60 GB` free disk during sharding, `~22 GB` steady-state):** Prelude layers `0–13` + `11.9 GiB` SSD-mmap PLE table.
-  - **Rank 2 (`8 GB+` RAM, `>= 6 GB` free disk):** Middle layers (`14–22` in `9/14/9/8` or `14–21` in `10/14/8/8`; 2 QSA layers, `kv4`).
-  - **Rank 3 (`8 GB+` RAM, `>= 6 GB` free disk):** Middle layers (`23–30` in `9/14/9/8` or `22–29` in `10/14/8/8`; 2 QSA layers, `kv8`).
-- **macOS 15+** with Xcode Command Line Tools (`clang`, `codesign`), Python `3.12` or `3.13`, and `git` / `rsync`.
+  - **Rank 0 (`16 GB+` RAM, `>= 10 GB` free disk):** Coordinator HTTP API, coda layers (`30–39` in `10/12/9/9` or `10/14/8/8`, `31–39` in `9/14/9/8`), `lm_head`, MTP head.
+  - **Rank 1 (`16 GB+` RAM, `>= 60 GB` free disk during sharding, `~22 GB` steady-state):** Prelude layers (`0–11` in `10/12/9/9`, `0–13` in `10/14/8/8`) + `11.9 GiB` SSD-mmap PLE table.
+  - **Rank 2 (`8 GB+` RAM, `>= 6 GB` free disk):** Middle layers (`12–20` in `10/12/9/9`, `14–21` in `10/14/8/8`; 2 QSA layers, `kv4`).
+  - **Rank 3 (`8 GB+` RAM, `>= 6 GB` free disk):** Middle layers (`21–29` in `10/12/9/9` with `kv84` K8/V4, or `22–29` in `10/14/8/8` with `kv8`; 2 QSA layers).
+- **macOS 15+** with Xcode Command Line Tools (`clang`, `codesign`), `uv` (recommended; automatic `pip` fallback), Python `3.12` or `3.13`, and `git` / `rsync`.
 - **Network:** Any flat LAN. On 2.4 GHz `20 MHz` Wi-Fi (`~30 Mbps` real TCP), `pure_wire` is `~42–50 ms/round` and the ring reaches **`66.16 tok/s`** (`wht665`, `CONNS=4`). Moving to 5 GHz (`80 MHz`) Wi-Fi or an inexpensive 8-port 1 Gbit/s Ethernet switch drops `pure_wire` to `~1 ms` (unlocking `~85–95 tok/s` and allowing `--wire-mode bf16` for zero wire quantization loss).
 
 > If all four nodes have `16 GB` RAM, you can run `--custom-split 10,10,10,10` in `src/shard_qwen4.py` and `--kv-bits 0` (`bf16` KV) on all ranks.

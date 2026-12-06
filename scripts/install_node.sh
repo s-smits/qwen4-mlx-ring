@@ -15,12 +15,21 @@ MLX_VLM_REF="v0.8.1"
 OMLX_REPO="https://github.com/jundot/omlx.git"
 OMLX_COMMIT="4586239"
 
-echo "=== 1/5 Creating venv ($VENV_DIR) using $PYTHON_BIN ==="
-if [ ! -d "$VENV_DIR" ]; then
-  "$PYTHON_BIN" -m venv "$VENV_DIR"
+echo "=== 1/5 Creating venv ($VENV_DIR) ==="
+if command -v uv >/dev/null 2>&1; then
+  echo "  Using uv ($(uv --version))"
+  if [ ! -d "$VENV_DIR" ]; then
+    uv venv --python "$PYTHON_BIN" "$VENV_DIR"
+  fi
+  uv pip install --python "$VENV_DIR/bin/python" -r "$REPO_ROOT/requirements.txt"
+else
+  echo "  uv not found; falling back to $PYTHON_BIN -m venv + pip"
+  if [ ! -d "$VENV_DIR" ]; then
+    "$PYTHON_BIN" -m venv "$VENV_DIR"
+  fi
+  "$VENV_DIR/bin/python" -m pip install --upgrade pip wheel >/dev/null
+  "$VENV_DIR/bin/python" -m pip install -r "$REPO_ROOT/requirements.txt"
 fi
-"$VENV_DIR/bin/python" -m pip install --upgrade pip wheel >/dev/null
-"$VENV_DIR/bin/python" -m pip install -r "$REPO_ROOT/requirements.txt"
 
 echo "=== 2/5 Fetching pinned mlx-vlm ($MLX_VLM_REF) ==="
 git clone --depth 1 --branch "$MLX_VLM_REF" "$MLX_VLM_REPO" "$TMP_DIR/mlx-vlm"
