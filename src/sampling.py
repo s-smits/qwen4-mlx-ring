@@ -3,14 +3,68 @@ and thinking-loop / thinking-budget intervention planner.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import math
+import os
 import re
 import uuid
 from collections import Counter
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import mlx.core as mx
+import numpy as np
+
+
+class _SampJobC(ctypes.Structure):
+    _fields_ = [
+        ("logits_bf16", ctypes.c_void_p),
+        ("history", ctypes.c_void_p),
+        ("hist_len", ctypes.c_size_t),
+        ("temperature", ctypes.c_float),
+        ("top_k", ctypes.c_int32),
+        ("top_p", ctypes.c_float),
+        ("min_p", ctypes.c_float),
+        ("rep_penalty", ctypes.c_float),
+        ("pres_penalty", ctypes.c_float),
+        ("freq_penalty", ctypes.c_float),
+        ("dry_mult", ctypes.c_float),
+        ("dry_base", ctypes.c_float),
+        ("dry_allowed_len", ctypes.c_int32),
+        ("rng_seed", ctypes.c_uint64),
+    ]
+
+
+_FAST_SAMP_ONE: Any = None
+_FAST_SAMP_BATCH: Any = None
+_FAST_DETECT_LOOP: Any = None
+try:
+    _fw_path = Path(__file__).resolve().parent / "libfast_wire.dylib"
+    if _fw_path.is_file():
+        _fw_lib = ctypes.CDLL(str(_fw_path))
+        if hasattr(_fw_lib, "sample_logits_bf16"):
+            _FAST_SAMP_ONE = _fw_lib.sample_logits_bf16
+            _FAST_SAMP_ONE.argtypes = [
+                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_float, ctypes.c_int32,
+                ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int32, ctypes.c_uint64,
+            ]
+            _FAST_SAMP_ONE.restype = ctypes.c_int32
+        if hasattr(_fw_lib, "sample_logits_bf16_batch"):
+            _FAST_SAMP_BATCH = _fw_lib.sample_logits_bf16_batch
+            _FAST_SAMP_BATCH.argtypes = [
+                ctypes.POINTER(_SampJobC), ctypes.c_size_t, ctypes.c_size_t,
+                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+            ]
+            _FAST_SAMP_BATCH.restype = None
+        if hasattr(_fw_lib, "detect_thinking_loop"):
+            _FAST_DETECT_LOOP = _fw_lib.detect_thinking_loop
+            _FAST_DETECT_LOOP.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            _FAST_DETECT_LOOP.restype = ctypes.c_int32
+except Exception:
+    _FAST_SAMP_ONE = _FAST_SAMP_BATCH = _FAST_DETECT_LOOP = None
 
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 _TOOL_OPEN, _TOOL_CLOSE = "<tool_call>", "</tool_call>"
@@ -164,6 +218,9 @@ class TokenSampler:
     def __init__(self, tokenizer: Any) -> None:
         self.tokenizer = tokenizer
         self._breaker_cache: Dict[int, bool] = {}
+        self._breaker_u8 = np.zeros(262144, dtype=np.uint8)
+        self._breaker_seen: set[int] = set()
+        self._rng_counter = int.from_bytes(os.urandom(8), "little")
         self.tid_think_open = int(tokenizer.convert_tokens_to_ids(THINK_OPEN))
         self.tid_think_close = int(tokenizer.convert_tokens_to_ids(THINK_CLOSE))
         enc = lambda s: list(tokenizer.encode(s, add_special_tokens=False))
@@ -175,11 +232,89 @@ class TokenSampler:
     def is_pure_greedy(req: Any) -> bool:
         return req.temperature <= 0.0 and req.dry_multiplier <= 0.0 and req.repetition_penalty == 1.0 and req.presence_penalty == 0.0 and req.frequency_penalty == 0.0
 
+    def _next_seed(self) -> int:
+        self._rng_counter = (self._rng_counter + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        return self._rng_counter
+
     def _is_dry_breaker(self, tid: int) -> bool:
         if (hit := self._breaker_cache.get(tid)) is None:
             hit = any(ch in self.tokenizer.decode([tid], skip_special_tokens=False) for ch in ("\n", ":", '"', "*"))
             self._breaker_cache[tid] = hit
+            if 0 <= tid < len(self._breaker_u8):
+                self._breaker_u8[tid] = 1 if hit else 0
+                self._breaker_seen.add(tid)
         return hit
+
+    def _ensure_breakers(self, toks: List[int]) -> None:
+        unseen = set(toks) - self._breaker_seen
+        if unseen:
+            for tid in unseen:
+                self._is_dry_breaker(tid)
+
+    def _sample_1d_c(self, logits_1d: mx.array, req: Any, history: List[int]) -> int:
+        if _FAST_SAMP_ONE is None or logits_1d.dtype != mx.bfloat16 or int(logits_1d.shape[0]) > 262144:
+            return -1
+        tail = history[-req.dry_penalty_last_n :] if (req.dry_penalty_last_n > 0 and len(history) > req.dry_penalty_last_n) else history
+        if len(tail) > 2048:
+            return -1
+        if req.dry_multiplier > 0.0 and tail:
+            self._ensure_breakers(tail)
+        mx.eval(logits_1d)
+        u16 = np.ascontiguousarray(np.asarray(logits_1d.view(mx.uint16)), dtype=np.uint16)
+        h_arr = np.asarray(tail, dtype=np.int32) if tail else None
+        return int(_FAST_SAMP_ONE(
+            u16.ctypes.data, int(u16.size),
+            h_arr.ctypes.data if h_arr is not None else 0, len(tail),
+            self._breaker_u8.ctypes.data, len(self._breaker_u8),
+            float(req.temperature), int(req.top_k), float(req.top_p), float(req.min_p),
+            float(req.repetition_penalty), float(req.presence_penalty), float(req.frequency_penalty),
+            float(req.dry_multiplier), float(req.dry_base), int(req.dry_allowed_length), self._next_seed(),
+        ))
+
+    def sample_batch(self, logits_b: mx.array, steps: List[Any]) -> Optional[List[List[int]]]:
+        """Parallel C NEON+GCD sampling across all B x L rows of a batch (falls back per-row if needed)."""
+        if _FAST_SAMP_BATCH is None or logits_b.dtype != mx.bfloat16 or logits_b.ndim != 3:
+            return None
+        B, L, V = int(logits_b.shape[0]), int(logits_b.shape[1]), int(logits_b.shape[2])
+        if B != len(steps) or V > 262144:
+            return None
+        mx.eval(logits_b)
+        u16_b = np.ascontiguousarray(np.asarray(logits_b.view(mx.uint16)), dtype=np.uint16)
+        n_jobs = B * L
+        jobs = (_SampJobC * n_jobs)()
+        hist_keepalive: List[Optional[np.ndarray]] = []
+        row_meta: List[Tuple[int, int, Any, List[int]]] = []
+        idx = 0
+        for b, st in enumerate(steps):
+            req = st.req
+            drafts = st.tokens[1:] if len(st.tokens) > 1 else []
+            base_hist = req.generated
+            for pos in range(L):
+                hist_full = base_hist if pos == 0 else (base_hist + drafts[:pos])
+                last_n = req.dry_penalty_last_n
+                tail = hist_full[-last_n:] if (last_n > 0 and len(hist_full) > last_n) else hist_full
+                if req.dry_multiplier > 0.0 and tail:
+                    self._ensure_breakers(tail)
+                if len(tail) > 2048:
+                    return None
+                h_arr = np.asarray(tail, dtype=np.int32) if tail else None
+                hist_keepalive.append(h_arr)
+                row_meta.append((b, pos, req, hist_full))
+                row_ptr = int(u16_b[b, pos].ctypes.data)
+                jobs[idx] = _SampJobC(
+                    row_ptr, h_arr.ctypes.data if h_arr is not None else 0, len(tail),
+                    float(req.temperature), int(req.top_k), float(req.top_p), float(req.min_p),
+                    float(req.repetition_penalty), float(req.presence_penalty), float(req.frequency_penalty),
+                    float(req.dry_multiplier), float(req.dry_base), int(req.dry_allowed_length), self._next_seed(),
+                )
+                idx += 1
+        out_arr = np.empty(n_jobs, dtype=np.int32)
+        _FAST_SAMP_BATCH(jobs, n_jobs, V, self._breaker_u8.ctypes.data, len(self._breaker_u8), out_arr.ctypes.data)
+        preds_b: List[List[int]] = [[0] * L for _ in range(B)]
+        for ji, (b, pos, req, hist_full) in enumerate(row_meta):
+            tok = int(out_arr[ji])
+            preds_b[b][pos] = tok if tok >= 0 else self._sample_1d_py(logits_b[b, pos], req, hist_full)
+        return preds_b
 
     def _dry_scan(self, tail: List[int], allowed: int, mult: float, base: float, stop_on_breaker: bool, out: Dict[int, float]) -> None:
         m = len(tail)
@@ -202,6 +337,11 @@ class TokenSampler:
     def sample_1d(self, logits_1d: mx.array, req: Any, history: List[int]) -> int:
         if self.is_pure_greedy(req):
             pred = mx.argmax(logits_1d, axis=-1); mx.eval(pred); return int(pred.item())
+        if (c_tok := self._sample_1d_c(logits_1d, req, history)) >= 0:
+            return c_tok
+        return self._sample_1d_py(logits_1d, req, history)
+
+    def _sample_1d_py(self, logits_1d: mx.array, req: Any, history: List[int]) -> int:
         row = logits_1d.astype(mx.float32)
         if history and (req.repetition_penalty != 1.0 or req.presence_penalty != 0.0 or req.frequency_penalty != 0.0):
             counts = Counter(history[-req.dry_penalty_last_n :] if req.dry_penalty_last_n > 0 else history)
@@ -241,6 +381,10 @@ class TokenSampler:
     def sample_verify_row(self, logits_2d: mx.array, req: Any, drafts: List[int]) -> List[int]:
         if self.is_pure_greedy(req):
             preds = mx.argmax(logits_2d, axis=-1); mx.eval(preds); return [int(x) for x in preds.tolist()]
+        if _FAST_SAMP_BATCH is not None and logits_2d.dtype == mx.bfloat16:
+            st_stub = type("_S", (), {"req": req, "tokens": [0] + list(drafts)})()
+            if (pb := self.sample_batch(logits_2d[None, :, :], [st_stub])) is not None:
+                return pb[0]
         out, hist = [], list(req.generated)
         for pos in range(int(logits_2d.shape[0])):
             out.append(self.sample_1d(logits_2d[pos], req, hist))
@@ -259,16 +403,24 @@ class TokenSampler:
             return None
         tail = req.generated[-512:]
         m, reason = len(tail), None
-        for length in range(8, min(192, m // 2) + 1):
-            if tail[m - length :] == tail[m - 2 * length : m - length]:
-                reason = f"exact-cycle(L={length})"; break
-        if reason is None and m >= 48:
-            counts: Dict[Tuple[int, ...], int] = {}
-            for i in range(m - 11):
-                ng = tuple(tail[i : i + 12])
-                counts[ng] = counts.get(ng, 0) + 1
-                if counts[ng] >= 3:
-                    reason = "repeated-12gram(>=3x)"; break
+        if _FAST_DETECT_LOOP is not None:
+            t_arr = np.asarray(tail, dtype=np.int32)
+            rc = int(_FAST_DETECT_LOOP(t_arr.ctypes.data, len(t_arr)))
+            if rc > 0:
+                reason = f"exact-cycle(L={rc})"
+            elif rc < 0:
+                reason = "repeated-12gram(>=3x)"
+        else:
+            for length in range(8, min(192, m // 2) + 1):
+                if tail[m - length :] == tail[m - 2 * length : m - length]:
+                    reason = f"exact-cycle(L={length})"; break
+            if reason is None and m >= 48:
+                counts: Dict[Tuple[int, ...], int] = {}
+                for i in range(m - 11):
+                    ng = tuple(tail[i : i + 12])
+                    counts[ng] = counts.get(ng, 0) + 1
+                    if counts[ng] >= 3:
+                        reason = "repeated-12gram(>=3x)"; break
         if reason is None:
             return None
         return (self._loop_nudge, reason, False) if req.loop_breaks == 0 else (self._force_close, f"{reason}->force-close", True)

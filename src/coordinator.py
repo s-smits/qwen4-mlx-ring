@@ -66,7 +66,7 @@ class ActiveRequest:
     draft_k: int; min_cum_prob: float; wire_int8: bool; prefill_chunk: int; fast_verify: bool
     loop: asyncio.AbstractEventLoop; future: asyncio.Future
     stream_q: Optional[asyncio.Queue] = None; parse_channels: bool = False
-    stream_parser: Optional[Qwen4StreamParser] = None; emitted_text_len: int = 0
+    stream_parser: Optional[Qwen4StreamParser] = None; emitted_text_len: int = 0; decoded_tok_pos: int = 0
     cache0: Optional[Any] = None; mtp_cache: Optional[list] = None; mtp_hist_offset: int = 0
     mtp_pending_hidden: Optional[mx.array] = None; pending_tx0: Optional[Any] = None
     prev_verify_len: int = 0; prev_keep_len: int = 0; use_mtp: bool = False
@@ -301,14 +301,36 @@ class DistributedQwen4Coordinator:
     def cancel_request(self, req: ActiveRequest) -> None:
         with self._cond: req.cancelled = True; self._cond.notify_all()
 
+    def _decode_incremental_delta(self, req: ActiveRequest, skip_special: bool) -> Optional[str]:
+        """O(1) incremental BPE token decoder (avoids O(N^2) full-sequence decode per emitted token)."""
+        n = len(req.generated)
+        if n <= req.decoded_tok_pos:
+            return None
+        ctx_start = max(0, req.decoded_tok_pos - 2)
+        prefix = self.tokenizer.decode(req.generated[ctx_start : req.decoded_tok_pos], skip_special_tokens=skip_special) if req.decoded_tok_pos > ctx_start else ""
+        window = self.tokenizer.decode(req.generated[ctx_start:n], skip_special_tokens=skip_special)
+        if window.endswith("\ufffd"):
+            return None
+        if window.startswith(prefix):
+            delta = window[len(prefix) :]
+            req.decoded_tok_pos = n
+            req.emitted_text_len += len(delta)
+            return delta or None
+        full = self.tokenizer.decode(req.generated, skip_special_tokens=skip_special)
+        if full.endswith("\ufffd") or len(full) <= req.emitted_text_len:
+            return None
+        delta = full[req.emitted_text_len :]
+        req.emitted_text_len = len(full)
+        req.decoded_tok_pos = n
+        return delta
+
     def _emit_stream_delta(self, req: ActiveRequest) -> None:
         if not req.generated:
             return
         if req.parse_channels and req.stream_parser is not None:
-            full = self.tokenizer.decode(req.generated, skip_special_tokens=False)
-            if full.endswith("\ufffd") or len(full) <= req.emitted_text_len:
+            delta = self._decode_incremental_delta(req, skip_special=False)
+            if not delta:
                 return
-            delta, req.emitted_text_len = full[req.emitted_text_len :], len(full)
             for ev in req.stream_parser.feed(delta):
                 if req.stream_q is not None: req.loop.call_soon_threadsafe(req.stream_q.put_nowait, ev)
                 if "reasoning" in ev: self._tap_emit({"type": "reasoning", "req_id": req.req_id, "text": ev["reasoning"], "tokens": len(req.generated)})
@@ -317,10 +339,9 @@ class DistributedQwen4Coordinator:
             return
         if req.stream_q is None and not self._tap_subs:
             return
-        full = self.tokenizer.decode(req.generated, skip_special_tokens=True)
-        if full.endswith("\ufffd") or len(full) <= req.emitted_text_len:
+        delta = self._decode_incremental_delta(req, skip_special=True)
+        if not delta:
             return
-        delta, req.emitted_text_len = full[req.emitted_text_len :], len(full)
         if req.stream_q is not None: req.loop.call_soon_threadsafe(req.stream_q.put_nowait, {"delta": delta})
         if self._tap_subs: self._tap_emit({"type": "content", "req_id": req.req_id, "text": delta, "tokens": len(req.generated)})
 
@@ -851,6 +872,8 @@ class DistributedQwen4Coordinator:
         if all_greedy:
             pa = mx.argmax(logits_b, axis=-1); mx.eval(pa, raw_h_b)
             preds_b = [[int(x) for x in row] for row in pa.tolist()]
+        elif hasattr(self.sampler, "sample_batch"):
+            preds_b = self.sampler.sample_batch(logits_b, bstep.steps)
         self._update_rank_telemetry(meta)
         base_st = self._build_stats((time.perf_counter() - bstep.t_send) * 1000.0, (time.perf_counter() - t_c0) * 1000.0, meta, r0_q_ms=r0_q_ms)
         self._r0_q_sum += r0_q_ms; self._wire_sum += base_st["wire_ms"]; self._batch_cnt += 1

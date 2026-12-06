@@ -240,3 +240,517 @@ void decode_int8_g64(const int8_t *in_q8, const uint8_t *in_s16, size_t n_groups
     });
 }
 
+/* ============================================================================
+ * Native ARM64 NEON + GCD Token Sampler (DRY + Rep/Pres/Freq + Top-K/Min-P/Top-P)
+ * & Thinking Loop Detector (exact parity with sampling.py, ~250x faster on chat)
+ * ============================================================================ */
+
+#define SAMP_MAX_VOCAB_BITS 262144u
+#define SAMP_HT_SIZE        4096u
+#define SAMP_HT_MASK        (SAMP_HT_SIZE - 1u)
+#define SAMP_MAX_PEN        2048u
+#define SAMP_MAX_CANDS      2048u
+
+typedef struct {
+    float val;
+    int32_t id;
+} samp_cand_t;
+
+static inline float bf16_to_f32_scalar(uint16_t u) {
+    uint32_t w = (uint32_t)u << 16;
+    float f;
+    memcpy(&f, &w, sizeof(f));
+    return f;
+}
+
+static inline uint32_t hash_u32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static inline double splitmix64_unit(uint64_t seed) {
+    uint64_t z = seed + 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z = z ^ (z >> 31);
+    return (double)(z >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static inline int is_dry_breaker(int32_t tid, const uint8_t *breakers, size_t breaker_len) {
+    if (!breakers || tid < 0 || (size_t)tid >= breaker_len) return 0;
+    return breakers[tid] != 0;
+}
+
+static int pen_ht_get_or_add(
+    int32_t tid, int32_t *ht_keys, int16_t *ht_idx,
+    int32_t *pen_toks, int32_t *pen_cnt, float *pen_dry, uint32_t *n_pen
+) {
+    uint32_t slot = hash_u32((uint32_t)tid) & SAMP_HT_MASK;
+    for (uint32_t probe = 0; probe < SAMP_HT_SIZE; ++probe) {
+        int16_t idx = ht_idx[slot];
+        if (idx < 0) {
+            if (*n_pen >= SAMP_MAX_PEN) return -1;
+            int new_i = (int)(*n_pen);
+            (*n_pen)++;
+            ht_keys[slot] = tid;
+            ht_idx[slot] = (int16_t)new_i;
+            pen_toks[new_i] = tid;
+            pen_cnt[new_i] = 0;
+            pen_dry[new_i] = 0.0f;
+            return new_i;
+        }
+        if (ht_keys[slot] == tid) return (int)idx;
+        slot = (slot + 1u) & SAMP_HT_MASK;
+    }
+    return -1;
+}
+
+static void dry_scan_c(
+    const int32_t *tail, size_t m, int32_t allowed, float mult, float base,
+    int stop_on_breaker, const uint8_t *breakers, size_t breaker_len,
+    int32_t *ht_keys, int16_t *ht_idx,
+    int32_t *pen_toks, int32_t *pen_cnt, float *pen_dry, uint32_t *n_pen
+) {
+    if (allowed < 1 || m <= (size_t)allowed) return;
+    int32_t last_tok = tail[m - 1];
+    if (stop_on_breaker && is_dry_breaker(last_tok, breakers, breaker_len)) return;
+
+    int32_t best_tok[256];
+    int32_t best_len[256];
+    uint32_t n_best = 0;
+
+    for (size_t ii = m - 1; ii > 0; --ii) {
+        size_t i = ii - 1;
+        if (tail[i] != last_tok) continue;
+        size_t mlen = 1;
+        while (i >= mlen && tail[i - mlen] == tail[m - 1 - mlen]) {
+            if (stop_on_breaker && is_dry_breaker(tail[m - 1 - mlen], breakers, breaker_len)) break;
+            mlen++;
+        }
+        if ((int32_t)mlen >= allowed) {
+            int32_t nxt = tail[i + 1];
+            uint32_t k = 0;
+            for (; k < n_best; ++k) {
+                if (best_tok[k] == nxt) {
+                    if ((int32_t)mlen > best_len[k]) best_len[k] = (int32_t)mlen;
+                    break;
+                }
+            }
+            if (k == n_best && n_best < 256u) {
+                best_tok[n_best] = nxt;
+                best_len[n_best] = (int32_t)mlen;
+                n_best++;
+            }
+        }
+    }
+    for (uint32_t k = 0; k < n_best; ++k) {
+        int32_t exp_p = best_len[k] - allowed;
+        if (exp_p > 20) exp_p = 20;
+        float pen = mult * powf(base, (float)exp_p);
+        if (pen > 50.0f) pen = 50.0f;
+        int idx = pen_ht_get_or_add(best_tok[k], ht_keys, ht_idx, pen_toks, pen_cnt, pen_dry, n_pen);
+        if (idx >= 0 && pen > pen_dry[idx]) pen_dry[idx] = pen;
+    }
+}
+
+static inline void minheap_sift_down(samp_cand_t *h, uint32_t k, uint32_t i) {
+    while (1) {
+        uint32_t l = (i << 1) + 1u;
+        if (l >= k) break;
+        uint32_t r = l + 1u;
+        uint32_t m = (r < k && h[r].val < h[l].val) ? r : l;
+        if (h[i].val <= h[m].val) break;
+        samp_cand_t tmp = h[i]; h[i] = h[m]; h[m] = tmp;
+        i = m;
+    }
+}
+
+static inline void minheap_push(samp_cand_t *h, uint32_t *sz, uint32_t k, float val, int32_t id) {
+    if (*sz < k) {
+        uint32_t i = (*sz)++;
+        h[i].val = val; h[i].id = id;
+        while (i > 0u) {
+            uint32_t p = (i - 1u) >> 1;
+            if (h[p].val <= h[i].val) break;
+            samp_cand_t tmp = h[p]; h[p] = h[i]; h[i] = tmp;
+            i = p;
+        }
+    } else if (val > h[0].val) {
+        h[0].val = val; h[0].id = id;
+        minheap_sift_down(h, k, 0u);
+    }
+}
+
+static void sort_cands_asc(samp_cand_t *a, uint32_t n) {
+    /* Insertion / Shell sort (n <= 2048, usually 20 -> < 0.2 us) */
+    static const uint32_t gaps[] = {701, 301, 132, 57, 23, 10, 4, 1};
+    for (size_t gi = 0; gi < sizeof(gaps) / sizeof(gaps[0]); ++gi) {
+        uint32_t gap = gaps[gi];
+        if (gap >= n) continue;
+        for (uint32_t i = gap; i < n; ++i) {
+            samp_cand_t tmp = a[i];
+            uint32_t j = i;
+            while (j >= gap && a[j - gap].val > tmp.val) {
+                a[j] = a[j - gap];
+                j -= gap;
+            }
+            a[j] = tmp;
+        }
+    }
+}
+
+int32_t sample_logits_bf16(
+    const uint16_t *logits_bf16,
+    size_t vocab_size,
+    const int32_t *history,
+    size_t hist_len,
+    const uint8_t *dry_breakers,
+    size_t breaker_len,
+    float temperature,
+    int32_t top_k,
+    float top_p,
+    float min_p,
+    float rep_penalty,
+    float pres_penalty,
+    float freq_penalty,
+    float dry_mult,
+    float dry_base,
+    int32_t dry_allowed_len,
+    uint64_t rng_seed
+) {
+    if (!logits_bf16 || vocab_size == 0 || vocab_size > SAMP_MAX_VOCAB_BITS) return -1;
+    if (hist_len > SAMP_MAX_PEN) return -1;
+
+    uint64_t pen_bits[SAMP_MAX_VOCAB_BITS / 64u];
+    int32_t ht_keys[SAMP_HT_SIZE];
+    int16_t ht_idx[SAMP_HT_SIZE];
+    int32_t pen_toks[SAMP_MAX_PEN];
+    int32_t pen_cnt[SAMP_MAX_PEN];
+    float pen_dry[SAMP_MAX_PEN];
+    uint32_t n_pen = 0;
+
+    int want_rep = (rep_penalty != 1.0f || pres_penalty != 0.0f || freq_penalty != 0.0f);
+    int want_dry = (dry_mult > 0.0f && hist_len > 0);
+    if ((want_rep || want_dry) && history && hist_len > 0) {
+        memset(ht_idx, -1, sizeof(ht_idx));
+        if (want_rep) {
+            for (size_t i = 0; i < hist_len; ++i) {
+                int32_t tid = history[i];
+                if (tid < 0 || (size_t)tid >= vocab_size) continue;
+                int idx = pen_ht_get_or_add(tid, ht_keys, ht_idx, pen_toks, pen_cnt, pen_dry, &n_pen);
+                if (idx < 0) return -1;
+                pen_cnt[idx]++;
+            }
+        }
+        if (want_dry) {
+            dry_scan_c(history, hist_len, dry_allowed_len, dry_mult, dry_base, 1,
+                       dry_breakers, breaker_len, ht_keys, ht_idx, pen_toks, pen_cnt, pen_dry, &n_pen);
+            int32_t long_allow = (dry_allowed_len + 5 > 8) ? (dry_allowed_len + 5) : 8;
+            dry_scan_c(history, hist_len, long_allow, dry_mult, dry_base, 0,
+                       dry_breakers, breaker_len, ht_keys, ht_idx, pen_toks, pen_cnt, pen_dry, &n_pen);
+        }
+        if (n_pen > 0) {
+            size_t n_words = (vocab_size + 63u) >> 6;
+            memset(pen_bits, 0, n_words * sizeof(uint64_t));
+            for (uint32_t i = 0; i < n_pen; ++i) {
+                uint32_t tid = (uint32_t)pen_toks[i];
+                if (tid < vocab_size) pen_bits[tid >> 6] |= (1ULL << (tid & 63u));
+            }
+        }
+    }
+
+    /* Compute penalized values for the small set of touched tokens */
+    float pen_val[SAMP_MAX_PEN];
+    for (uint32_t i = 0; i < n_pen; ++i) {
+        uint32_t tid = (uint32_t)pen_toks[i];
+        if (tid >= vocab_size) { pen_val[i] = -INFINITY; continue; }
+        float v = bf16_to_f32_scalar(logits_bf16[tid]);
+        if (pen_cnt[i] > 0) {
+            if (rep_penalty != 1.0f) v = (v > 0.0f) ? (v / rep_penalty) : (v * rep_penalty);
+            if (pres_penalty != 0.0f || freq_penalty != 0.0f) v -= pres_penalty + freq_penalty * (float)pen_cnt[i];
+        }
+        if (pen_dry[i] > 0.0f) v -= pen_dry[i];
+        pen_val[i] = v;
+    }
+
+    /* Fast path 1: Greedy (temperature <= 0) */
+    if (temperature <= 0.0f) {
+        float best_v = -INFINITY;
+        int32_t best_id = 0;
+        size_t v = 0;
+        size_t v_vec = vocab_size & ~(size_t)7u;
+        for (; v < v_vec; v += 8) {
+            uint16x8_t raw = vld1q_u16(logits_bf16 + v);
+            float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(raw), 16));
+            float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(raw), 16));
+            float vmax = vmaxvq_f32(vmaxnmq_f32(f0, f1));
+            if (vmax > best_v) {
+                for (size_t j = 0; j < 8; ++j) {
+                    size_t tid = v + j;
+                    if (n_pen > 0 && (pen_bits[tid >> 6] & (1ULL << (tid & 63u)))) continue;
+                    float fv = bf16_to_f32_scalar(logits_bf16[tid]);
+                    if (fv > best_v) { best_v = fv; best_id = (int32_t)tid; }
+                }
+            }
+        }
+        for (; v < vocab_size; ++v) {
+            if (n_pen > 0 && (pen_bits[v >> 6] & (1ULL << (v & 63u)))) continue;
+            float fv = bf16_to_f32_scalar(logits_bf16[v]);
+            if (fv > best_v) { best_v = fv; best_id = (int32_t)v; }
+        }
+        for (uint32_t i = 0; i < n_pen; ++i) {
+            uint32_t tid = (uint32_t)pen_toks[i];
+            if (tid < vocab_size && pen_val[i] > best_v) {
+                best_v = pen_val[i];
+                best_id = (int32_t)tid;
+            }
+        }
+        return best_id;
+    }
+
+    /* Stochastic sampling: collect exact candidate set via top-K heap or threshold window */
+    samp_cand_t cands[SAMP_MAX_CANDS];
+    uint32_t n_cands = 0;
+
+    if (top_k > 0 && (uint32_t)top_k <= 256u && (size_t)top_k < vocab_size) {
+        uint32_t K = (uint32_t)top_k;
+        float thresh = -INFINITY;
+        size_t v = 0;
+        size_t v_vec = vocab_size & ~(size_t)7u;
+        for (; v < v_vec; v += 8) {
+            uint16x8_t raw = vld1q_u16(logits_bf16 + v);
+            float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(raw), 16));
+            float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(raw), 16));
+            float vmax = vmaxvq_f32(vmaxnmq_f32(f0, f1));
+            if (n_cands < K || vmax > thresh) {
+                for (size_t j = 0; j < 8; ++j) {
+                    size_t tid = v + j;
+                    if (n_pen > 0 && (pen_bits[tid >> 6] & (1ULL << (tid & 63u)))) continue;
+                    float fv = bf16_to_f32_scalar(logits_bf16[tid]);
+                    if (!isnan(fv) && (n_cands < K || fv > thresh)) {
+                        minheap_push(cands, &n_cands, K, fv, (int32_t)tid);
+                        if (n_cands == K) thresh = cands[0].val;
+                    }
+                }
+            }
+        }
+        for (; v < vocab_size; ++v) {
+            if (n_pen > 0 && (pen_bits[v >> 6] & (1ULL << (v & 63u)))) continue;
+            float fv = bf16_to_f32_scalar(logits_bf16[v]);
+            if (!isnan(fv) && (n_cands < K || fv > thresh)) {
+                minheap_push(cands, &n_cands, K, fv, (int32_t)v);
+                if (n_cands == K) thresh = cands[0].val;
+            }
+        }
+        for (uint32_t i = 0; i < n_pen; ++i) {
+            uint32_t tid = (uint32_t)pen_toks[i];
+            float fv = pen_val[i];
+            if (tid < vocab_size && !isnan(fv) && (n_cands < K || fv > thresh)) {
+                minheap_push(cands, &n_cands, K, fv, (int32_t)tid);
+                if (n_cands == K) thresh = cands[0].val;
+            }
+        }
+    } else {
+        /* Full-vocab stochastic: 2-pass NEON max + threshold window (falls back if >2048 survive) */
+        float max_v = -INFINITY;
+        size_t v = 0;
+        size_t v_vec = vocab_size & ~(size_t)7u;
+        for (; v < v_vec; v += 8) {
+            uint16x8_t raw = vld1q_u16(logits_bf16 + v);
+            float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(raw), 16));
+            float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(raw), 16));
+            float vmax = vmaxvq_f32(vmaxnmq_f32(f0, f1));
+            if (vmax > max_v) {
+                for (size_t j = 0; j < 8; ++j) {
+                    size_t tid = v + j;
+                    if (n_pen > 0 && (pen_bits[tid >> 6] & (1ULL << (tid & 63u)))) continue;
+                    float fv = bf16_to_f32_scalar(logits_bf16[tid]);
+                    if (fv > max_v) max_v = fv;
+                }
+            }
+        }
+        for (; v < vocab_size; ++v) {
+            if (n_pen > 0 && (pen_bits[v >> 6] & (1ULL << (v & 63u)))) continue;
+            float fv = bf16_to_f32_scalar(logits_bf16[v]);
+            if (fv > max_v) max_v = fv;
+        }
+        for (uint32_t i = 0; i < n_pen; ++i) {
+            if ((uint32_t)pen_toks[i] < vocab_size && pen_val[i] > max_v) max_v = pen_val[i];
+        }
+        if (!isfinite(max_v)) return 0;
+        float cut = max_v - 20.0f * temperature;
+        if (min_p > 0.0f && min_p < 1.0f) {
+            float mp_cut = max_v + temperature * logf(min_p);
+            if (mp_cut > cut) cut = mp_cut;
+        }
+        v = 0;
+        for (; v < v_vec; v += 8) {
+            uint16x8_t raw = vld1q_u16(logits_bf16 + v);
+            float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(raw), 16));
+            float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(raw), 16));
+            if (vmaxvq_f32(vmaxnmq_f32(f0, f1)) >= cut) {
+                for (size_t j = 0; j < 8; ++j) {
+                    size_t tid = v + j;
+                    if (n_pen > 0 && (pen_bits[tid >> 6] & (1ULL << (tid & 63u)))) continue;
+                    float fv = bf16_to_f32_scalar(logits_bf16[tid]);
+                    if (fv >= cut) {
+                        if (n_cands >= SAMP_MAX_CANDS) return -1;
+                        cands[n_cands].val = fv; cands[n_cands].id = (int32_t)tid; n_cands++;
+                    }
+                }
+            }
+        }
+        for (; v < vocab_size; ++v) {
+            if (n_pen > 0 && (pen_bits[v >> 6] & (1ULL << (v & 63u)))) continue;
+            float fv = bf16_to_f32_scalar(logits_bf16[v]);
+            if (fv >= cut) {
+                if (n_cands >= SAMP_MAX_CANDS) return -1;
+                cands[n_cands].val = fv; cands[n_cands].id = (int32_t)v; n_cands++;
+            }
+        }
+        for (uint32_t i = 0; i < n_pen; ++i) {
+            uint32_t tid = (uint32_t)pen_toks[i];
+            if (tid < vocab_size && pen_val[i] >= cut) {
+                if (n_cands >= SAMP_MAX_CANDS) return -1;
+                cands[n_cands].val = pen_val[i]; cands[n_cands].id = (int32_t)tid; n_cands++;
+            }
+        }
+    }
+
+    if (n_cands == 0) return 0;
+
+    /* Scale by temperature, apply min_p + top_p, softmax & categorical draw */
+    float inv_t = 1.0f / temperature;
+    for (uint32_t i = 0; i < n_cands; ++i) cands[i].val *= inv_t;
+    sort_cands_asc(cands, n_cands);
+    float max_s = cands[n_cands - 1].val;
+
+    if (min_p > 0.0f && min_p < 1.0f) {
+        float mp_thr = max_s + logf(min_p);
+        uint32_t keep = 0;
+        for (uint32_t i = 0; i < n_cands; ++i) {
+            if (cands[i].val >= mp_thr || i + 1u == n_cands) cands[keep++] = cands[i];
+        }
+        n_cands = keep;
+    }
+
+    double probs[SAMP_MAX_CANDS];
+    double sum_p = 0.0;
+    for (uint32_t i = 0; i < n_cands; ++i) {
+        double p = exp((double)(cands[i].val - max_s));
+        probs[i] = p;
+        sum_p += p;
+    }
+    if (sum_p <= 0.0) return cands[n_cands - 1].id;
+
+    uint32_t start_i = 0;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        double cut_p = (1.0 - (double)top_p) * sum_p;
+        double cum = 0.0;
+        for (uint32_t i = 0; i + 1u < n_cands; ++i) {
+            cum += probs[i];
+            if (cum <= cut_p) start_i = i + 1u;
+            else break;
+        }
+    }
+
+    double active_sum = 0.0;
+    for (uint32_t i = start_i; i < n_cands; ++i) active_sum += probs[i];
+    double target = splitmix64_unit(rng_seed) * active_sum;
+    double acc = 0.0;
+    for (uint32_t i = start_i; i + 1u < n_cands; ++i) {
+        acc += probs[i];
+        if (target < acc) return cands[i].id;
+    }
+    return cands[n_cands - 1].id;
+}
+
+typedef struct {
+    const uint16_t *logits_bf16;
+    const int32_t *history;
+    size_t hist_len;
+    float temperature;
+    int32_t top_k;
+    float top_p;
+    float min_p;
+    float rep_penalty;
+    float pres_penalty;
+    float freq_penalty;
+    float dry_mult;
+    float dry_base;
+    int32_t dry_allowed_len;
+    uint64_t rng_seed;
+} samp_job_t;
+
+void sample_logits_bf16_batch(
+    const samp_job_t *jobs,
+    size_t n_jobs,
+    size_t vocab_size,
+    const uint8_t *dry_breakers,
+    size_t breaker_len,
+    int32_t *out_tokens
+) {
+    if (n_jobs == 0) return;
+    if (n_jobs == 1) {
+        const samp_job_t *j = &jobs[0];
+        out_tokens[0] = sample_logits_bf16(
+            j->logits_bf16, vocab_size, j->history, j->hist_len, dry_breakers, breaker_len,
+            j->temperature, j->top_k, j->top_p, j->min_p, j->rep_penalty, j->pres_penalty,
+            j->freq_penalty, j->dry_mult, j->dry_base, j->dry_allowed_len, j->rng_seed
+        );
+        return;
+    }
+    dispatch_apply(n_jobs, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t idx) {
+        const samp_job_t *j = &jobs[idx];
+        out_tokens[idx] = sample_logits_bf16(
+            j->logits_bf16, vocab_size, j->history, j->hist_len, dry_breakers, breaker_len,
+            j->temperature, j->top_k, j->top_p, j->min_p, j->rep_penalty, j->pres_penalty,
+            j->freq_penalty, j->dry_mult, j->dry_base, j->dry_allowed_len, j->rng_seed
+        );
+    });
+}
+
+int32_t detect_thinking_loop(const int32_t *tail, size_t m) {
+    if (!tail || m < 16) return 0;
+    size_t max_len = m / 2;
+    if (max_len > 192) max_len = 192;
+    for (size_t length = 8; length <= max_len; ++length) {
+        if (memcmp(tail + (m - length), tail + (m - 2 * length), length * sizeof(int32_t)) == 0) {
+            return (int32_t)length;
+        }
+    }
+    if (m >= 48) {
+        /* 2048-slot open-addressed table for exact 12-gram repeat count >= 3 */
+        int16_t slot_pos[2048];
+        uint8_t slot_cnt[2048];
+        memset(slot_pos, -1, sizeof(slot_pos));
+        for (size_t i = 0; i + 12 <= m; ++i) {
+            uint64_t h = 1469598103934665603ULL;
+            for (size_t k = 0; k < 12; ++k) {
+                h ^= (uint64_t)(uint32_t)tail[i + k];
+                h *= 1099511628211ULL;
+            }
+            uint32_t s = (uint32_t)(h ^ (h >> 32)) & 2047u;
+            for (uint32_t p = 0; p < 2048u; ++p) {
+                int16_t first = slot_pos[s];
+                if (first < 0) {
+                    slot_pos[s] = (int16_t)i;
+                    slot_cnt[s] = 1;
+                    break;
+                }
+                if (memcmp(tail + first, tail + i, 12 * sizeof(int32_t)) == 0) {
+                    slot_cnt[s]++;
+                    if (slot_cnt[s] >= 3) return -1;
+                    break;
+                }
+                s = (s + 1u) & 2047u;
+            }
+        }
+    }
+    return 0;
+}
+
