@@ -282,10 +282,11 @@ def run_verify_k1_parity(
         "collect_logprobs": True,
     })
     toks = k1["tokens"]
+    n = len(toks)
     acc_rate = float(k1.get("mtp_accept_rate", 0.0))
     k0 = post("/bench", {
         "prompt": prompt,
-        "max_tokens": len(toks),
+        "max_tokens": n,
         "temperature": 0.0,
         "draft_k": 0,
         "min_cum_prob": 0.0,
@@ -294,10 +295,20 @@ def run_verify_k1_parity(
         "collect_logprobs": True,
         "force_tokens": toks,
     })
-    diffs = [abs(a - b) for a, b in zip(k1["token_logprobs"], k0["token_logprobs"])]
+    k1_lps, k0_lps = k1.get("token_logprobs") or [], k0.get("token_logprobs") or []
+    k1_t1, k0_t1 = k1.get("top1_tokens") or [], k0.get("top1_tokens") or []
+    if (
+        not n
+        or k0.get("tokens") != toks
+        or any(len(vals) != n for vals in (k1_lps, k0_lps, k1_t1, k0_t1))
+    ):
+        raise ValueError("K=1 parity check requires aligned non-empty tokens, logprobs, and top-1 predictions")
+    if not all(math.isfinite(lp) for vals in (k1_lps, k0_lps) for lp in vals):
+        raise ValueError("K=1 parity check requires finite logprobs")
+    diffs = [abs(a - b) for a, b in zip(k1_lps, k0_lps)]
     mean_d = statistics.mean(diffs)
     max_d = max(diffs)
-    top1_eq = sum(1 for a, b in zip(k1["top1_tokens"], k0["top1_tokens"]) if a == b) / max(1, len(toks)) * 100.0
+    top1_eq = sum(1 for a, b in zip(k1_t1, k0_t1) if a == b) / n * 100.0
     exercised = 0.0 < acc_rate < 1.0
     ok = exercised and mean_d <= max_mean_diff and top1_eq >= min_top1
     print(
