@@ -112,6 +112,11 @@ Every 8 GB survival gate runs `benchmarks/bench_8gb_soak.py` directly on an 8 GB
 | ANE FP16 `lm_head` / `draft_lm_head` vocab split (`16k` rows) at decode | `+0.37` to `+1.15 ms` slower (`GPU ‖ ANE`) | `64 MiB` FP16 overflows M1's `32 MiB` ANE SRAM and steals `68 GB/s` DRAM bandwidth from GPU's 4b/6b matmul |
 | Mid-layer ANE `out_proj` / `o_proj` / `shared_expert` during decode (`T=4`) or prefill (`V2–V4`) | `+0.12 ms/L` at `T=4`; gave back `10–77 ms` vs `V1` at `L=256/512` | Splitting MLX's fused Metal command buffer mid-layer adds `~0.25–1.5 ms` Metal drain per barrier and triggers M1 ANE's 10 ms DVFS power-gating cliff (`0.73 → 2.04 ms`) |
 | Rank 0 decode `GPU(lm_head) ‖ ANE(mtp.fc_hidden)` (`8 MiB`) | `19.21 → 19.44 ms` (`+0.23 ms`) | `fc_hidden` only takes `0.357 ms` on GPU; `+0.19 ms` DRAM contention + copy outweighs savings |
+| Intra-call decode vocab split `GPU(74%) ‖ ANE(LUT4 26%)` (`B=1..4`) | `+1.22` to `+2.34 ms` slower (`0/5` wins) | `draft_lm_head` saturates M1's `68 GB/s` bus; running ANE during `draft_lm_head` steals bandwidth (whereas overlapping ANE with `10L coda` wins `-5.04 ms` / `5/5`) |
+| ANE `LUT8+scale` (`uint8`, 256-level LUT) prefill on 8 GB R3 | `+33.2` to `+147.6 ms`, `64%` 9-layer drift, `+3.3 GiB` swap | `~2%` per-projection error compounds through GDN/MoE routing; FP16 ANE wins `-57.4 ms` (`5/5`) with `+72 MiB` RSS and zero quality loss |
+| ANE `W8A16` (`constexpr_blockwise_shift_scale`) & `ios16` `constexpr_affine_dequantize` on M1 | `ANECCompile()` failed across all BlobDataTypes | Unsupported on M1 (`H13`) ANE; hardware-native `constexpr_lut_to_dense` (`uint4` + global LUT + FP16 `row_scale`) compiles cleanly (`33.9 GB/s` on macOS 27) |
+| CPU AMX (`Accelerate` FP32 `shared_expert`) concurrent with GPU coda (`B=2`) | `+1.16 ms` contention (`0/5` wins); `0.546 ms` vs GPU `~0.15 ms` | 4-bit GPU matmul is faster and CPU AMX competes for LPDDR4X bandwidth |
+| Forcing macOS 15 ANE `LUT4` decode (`13.4 ms`) over 2.4 GHz Wi-Fi (`net ≈ 100 ms`) | `59.77` vs `60.95 tok/s` (`-1.9%` on Wi-Fi; `acc` rose `80.7% → 82.1%`) | Wi-Fi RTT (`~250 ms`) is the bottleneck, not Rank 0; `QWEN4_ANE_DECODE=auto` keeps GPU on Wi-Fi and auto-engages on Ethernet (`<35 ms`) or macOS 27 (`8.6 ms` ANE) |
 
 ## 6. Reproducing the Benchmarks
 

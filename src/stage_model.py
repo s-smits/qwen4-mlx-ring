@@ -283,16 +283,20 @@ class Qwen4StageModel(nn.Module):
         self.eval()
         mx.eval(self.parameters())
         self._ane_engine = None
+        self._ane_vocab = None
         try:
-            from ane_offload import attach_ane_offload
+            from ane_offload import attach_ane_offload, attach_ane_vocab_draft
             self._ane_engine = attach_ane_offload(self)
+            if rank == 0:
+                self._ane_vocab = attach_ane_vocab_draft(self)
         except Exception as ane_exc:
             print(f"[rank{rank}] WARNING: ANE offload init skipped: {ane_exc}", flush=True)
         print(
             f"[rank{rank}] Topology={self.topology} kv_bits={self.kv_bits} compiled={compiled} HC paths, "
             f"compiled_mlps={compiled_mlps}, zinc_mlps={zinc_mlps}, omlx_gdn={omlx_gdn}, "
             f"gathered_qkv={qkv_patched}, fused_projs={fused_projs}, "
-            f"ane_kernels={len(self._ane_engine._handles) if self._ane_engine is not None else 0}",
+            f"ane_kernels={len(self._ane_engine._handles) if self._ane_engine is not None else 0}, "
+            f"ane_vocab={self._ane_vocab.mode_label if self._ane_vocab is not None else 'off'}",
             flush=True,
         )
 
@@ -677,11 +681,17 @@ class Qwen4StageModel(nn.Module):
 
     def ane_stats(self) -> Dict[str, Any]:
         eng = getattr(self, "_ane_engine", None)
-        return eng.stats() if eng is not None else {"enabled": False, "kernels": 0, "min_tokens": 0, "calls": 0, "compile_s": 0.0}
+        out = eng.stats() if eng is not None else {"enabled": False, "kernels": 0, "min_tokens": 0, "calls": 0, "compile_s": 0.0}
+        voc = getattr(self, "_ane_vocab", None)
+        if voc is not None:
+            out["decode_vocab"] = voc.stats()
+        return out
 
     def close(self) -> None:
         if getattr(self, "_ane_engine", None) is not None:
             self._ane_engine.close()
+        if getattr(self, "_ane_vocab", None) is not None:
+            self._ane_vocab.close()
         if self._ple_emb_ref is not None and hasattr(self._ple_emb_ref, "close"):
             self._ple_emb_ref.close()
 
@@ -885,7 +895,7 @@ class Qwen4StageModel(nn.Module):
 
     def forward_mtp_batch(
         self, hidden_b: mx.array, toks_b: mx.array, mtp_caches: List[List[QSAKVCache]],
-        skip_head: bool = False, last_indices: Optional[List[int]] = None,
+        skip_head: bool = False, last_indices: Optional[List[int]] = None, return_head_in: bool = False,
     ) -> Tuple[Optional[mx.array], mx.array]:
         h = self.mtp.fuse_inputs(self.embed_tokens(toks_b), hidden_b)
         defer, write = hc_fused.write_enabled(), None
@@ -896,9 +906,6 @@ class Qwen4StageModel(nn.Module):
             branch = layer["mlp"](mixed)
             h, write = (hyper_in, (branch, inj)) if defer else (_hc_write(hyper_in, branch, inj), None)
         mtp_out, hc_hidden = self.mtp.hyper_connection_mixer(h, target_verify=False, write=write) if write is not None else (self.mtp.hyper_connection_mixer(h, target_verify=False), h)
-        if skip_head:
-            return None, hc_hidden
-        head = self.draft_lm_head if self.draft_lm_head is not None else self.lm_head
         B = int(mtp_out.shape[0])
         if last_indices is not None:
             idx_mx = mx.array(last_indices, dtype=mx.int32)
@@ -906,6 +913,9 @@ class Qwen4StageModel(nn.Module):
             hc_hidden = hc_hidden[mx.arange(B), idx_mx, :][:, None, :]
         else:
             head_in_2d = mx.contiguous(mtp_out[:, -1, :])
+        if skip_head:
+            return (head_in_2d if return_head_in else None), hc_hidden
+        head = self.draft_lm_head if self.draft_lm_head is not None else self.lm_head
         if B == 2 and getattr(head, "bits", 6) >= 6:
             logits_2d = head(mx.concatenate([head_in_2d, mx.zeros((1, head_in_2d.shape[1]), dtype=head_in_2d.dtype)], axis=0))[:2]
         else:
@@ -913,9 +923,13 @@ class Qwen4StageModel(nn.Module):
         return logits_2d[:, None, :], hc_hidden
 
     def forward_coda_batch(
-        self, h_batch: mx.array, per_req_caches: List[Tuple[List[Any], List[Any]]], speculative: bool = False, eval_output: bool = True,
+        self, h_batch: mx.array, per_req_caches: List[Tuple[List[Any], List[Any]]], speculative: bool = False,
+        eval_output: bool = True,
     ) -> Tuple[mx.array, mx.array]:
-        h, write = self._run_layers_batch(self.coda_layers, [c[1] for c in per_req_caches], h_batch, None, speculative=speculative, leave_deferred=True)
+        h, write = self._run_layers_batch(
+            self.coda_layers, [c[1] for c in per_req_caches], h_batch, None,
+            speculative=speculative, leave_deferred=True,
+        )
         mixed, raw_hidden = self.hyper_connection_mixer(h, target_verify=False, write=write) if write is not None else (self.hyper_connection_mixer(h, target_verify=False), h)
         B_c, L_c, D_c = mixed.shape
         if B_c == 2 and L_c == 1:

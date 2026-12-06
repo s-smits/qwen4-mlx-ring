@@ -17,6 +17,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -362,4 +363,381 @@ void ane_free(void *vh) {
         }
         free(h);
     }
+}
+
+/* ---------------- Hardware-Native LUT4 + Per-Channel Scale Vocab Argmax Engine ---------------- */
+
+static inline uint8_t quant_scalar_lut4(float v, const float mids[15]) {
+    int lo = 0, hi = 15;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (v > mids[mid]) lo = mid + 1;
+        else hi = mid;
+    }
+    return (uint8_t)lo;
+}
+
+void ane_quantize_lut4_f16(
+    const uint16_t *w_f16, int rows, int cols, const float *lut16,
+    uint8_t *out_idx, uint16_t *out_sc_f16
+) {
+    if (!w_f16 || !lut16 || !out_idx || !out_sc_f16 || rows <= 0 || cols <= 0 || (cols & 1) != 0) return;
+    float mids[15];
+    for (int i = 0; i < 15; i++) mids[i] = 0.5f * (lut16[i] + lut16[i + 1]);
+    const float *mids_p = mids;
+    int half_cols = cols >> 1;
+    const _Float16 *wf = (const _Float16 *)w_f16;
+    _Float16 *sf = (_Float16 *)out_sc_f16;
+
+    dispatch_apply((size_t)rows, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t r) {
+        const _Float16 *row = wf + r * (size_t)cols;
+        double sum2 = 0.0;
+        for (int c = 0; c < cols; c++) {
+            float v = (float)row[c];
+            sum2 += (double)v * (double)v;
+        }
+        float sc = (float)sqrt(sum2 / (double)cols) * 3.0f;
+        if (sc < 1e-6f) sc = 1e-6f;
+        _Float16 sc16 = (_Float16)sc;
+        sf[r] = sc16;
+        float inv_sc = 1.0f / (float)sc16;
+        uint8_t *dst = out_idx + r * (size_t)half_cols;
+        for (int k = 0; k < half_cols; k++) {
+            uint8_t q0 = quant_scalar_lut4((float)row[2 * k] * inv_sc, mids_p);
+            uint8_t q1 = quant_scalar_lut4((float)row[2 * k + 1] * inv_sc, mids_p);
+            dst[k] = (uint8_t)(q0 | (uint8_t)(q1 << 4));
+        }
+    });
+}
+
+typedef struct {
+    void *mdl;
+    void *req;
+    IOSurfaceRef ioIn;
+    IOSurfaceRef ioOuts[16];
+    int chunk_cout;
+    int n_chunks;
+    int row_offset;
+} AneVocabPart;
+
+typedef struct {
+    AneVocabPart parts[4];
+    int n_parts;
+    int cin;
+    int vocab_rows;
+    int seq;
+    int fast_path;
+    dispatch_semaphore_t done_sem;
+    atomic_int done_flag;
+    int async_rc;
+    int pending_B;
+    int32_t out_ids_buf[32];
+} AneVocabHandle;
+
+static int compile_lut4_part(
+    AneVocabPart *part, int cin, int chunk_cout, int n_chunks, int seq,
+    int row_offset, int vocab_rows,
+    const uint8_t *idx_all, const uint16_t *lut16_f16, const uint16_t *sc_all_f16
+) {
+    @autoreleasepool {
+        if (n_chunks < 1 || n_chunks > 16) return 0;
+        size_t row_idx_bytes = (size_t)cin / 2;
+        size_t idx_bytes = (size_t)chunk_cout * row_idx_bytes;
+        size_t sc_bytes = (size_t)chunk_cout * 2;
+        size_t lut_bytes = 16 * 2;
+
+        size_t pos = 64;
+        uint64_t off_lut = pos; pos = ((pos + 64 + lut_bytes) + 63) & ~(size_t)63;
+        uint64_t off_idx[16], off_sc[16];
+        for (int k = 0; k < n_chunks; k++) {
+            off_idx[k] = pos; pos = ((pos + 64 + idx_bytes) + 63) & ~(size_t)63;
+            off_sc[k]  = pos; pos = ((pos + 64 + sc_bytes)  + 63) & ~(size_t)63;
+        }
+        uint8_t *buf = (uint8_t *)calloc(1, pos);
+        if (!buf) return 0;
+        buf[0] = 1;
+        buf[4] = 2;
+        uint32_t magic = 0xDEADBEEF;
+
+        {
+            uint32_t dt = 2; uint64_t sz = lut_bytes, d = off_lut + 64;
+            memcpy(buf + off_lut, &magic, 4); memcpy(buf + off_lut + 4, &dt, 4);
+            memcpy(buf + off_lut + 8, &sz, 8); memcpy(buf + off_lut + 16, &d, 8);
+            memcpy(buf + d, lut16_f16, lut_bytes);
+        }
+        for (int k = 0; k < n_chunks; k++) {
+            int r0 = row_offset + k * chunk_cout;
+            int valid_rows = vocab_rows - r0;
+            if (valid_rows < 0) valid_rows = 0;
+            if (valid_rows > chunk_cout) valid_rows = chunk_cout;
+
+            uint32_t dt = 8; uint64_t sz = idx_bytes, d = off_idx[k] + 64;
+            memcpy(buf + off_idx[k], &magic, 4); memcpy(buf + off_idx[k] + 4, &dt, 4);
+            memcpy(buf + off_idx[k] + 8, &sz, 8); memcpy(buf + off_idx[k] + 16, &d, 8);
+            if (valid_rows > 0) {
+                memcpy(buf + d, idx_all + (size_t)r0 * row_idx_bytes, (size_t)valid_rows * row_idx_bytes);
+            }
+
+            dt = 2; sz = sc_bytes; d = off_sc[k] + 64;
+            memcpy(buf + off_sc[k], &magic, 4); memcpy(buf + off_sc[k] + 4, &dt, 4);
+            memcpy(buf + off_sc[k] + 8, &sz, 8); memcpy(buf + off_sc[k] + 16, &d, 8);
+            if (valid_rows > 0) {
+                memcpy(buf + d, sc_all_f16 + (size_t)r0, (size_t)valid_rows * 2);
+            }
+        }
+        NSData *wblob = [NSData dataWithBytesNoCopy:buf length:pos freeWhenDone:YES];
+
+        NSMutableString *mil = [NSMutableString string];
+        [mil appendFormat:
+            @"program(1.3)\n"
+            @"[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, "
+            @"{\"coremlc-version\", \"3505.4.1\"}, {\"coremltools-component-milinternal\", \"\"}, "
+            @"{\"coremltools-version\", \"9.0\"}})]\n"
+            @"{\n"
+            @"    func main<ios18>(tensor<fp16, [1, %d, 1, %d]> x) {\n"
+            @"        string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
+            @"        tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1, 1])];\n"
+            @"        tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0, 0, 0, 0])];\n"
+            @"        tensor<int32, [2]> dl = const()[name=string(\"dl\"), val=tensor<int32, [2]>([1, 1])];\n"
+            @"        int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
+            @"        tensor<fp16, [1, 1, 1, 1, 16, 1]> lut = const()[name=string(\"lut\"), val=tensor<fp16, [1, 1, 1, 1, 16, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n",
+            cin, seq, (unsigned long long)off_lut];
+        NSMutableArray *rets = [NSMutableArray array];
+        for (int k = 0; k < n_chunks; k++) {
+            [mil appendFormat:
+                @"        tensor<uint4, [%d, %d, 1, 1]> idx%d = const()[name=string(\"idx%d\"), val=tensor<uint4, [%d, %d, 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+                @"        tensor<fp16, [1, %d, 1, 1]> sc%d = const()[name=string(\"sc%d\"), val=tensor<fp16, [1, %d, 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+                @"        tensor<fp16, [%d, %d, 1, 1]> W%d = constexpr_lut_to_dense(indices=idx%d, lut=lut)[name=string(\"W%d\")];\n"
+                @"        tensor<fp16, [1, %d, 1, %d]> c%d = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=W%d, x=x)[name=string(\"c%d\")];\n"
+                @"        tensor<fp16, [1, %d, 1, %d]> y%d = mul(x=c%d, y=sc%d)[name=string(\"y%d\")];\n",
+                chunk_cout, cin, k, k, chunk_cout, cin, (unsigned long long)off_idx[k],
+                chunk_cout, k, k, chunk_cout, (unsigned long long)off_sc[k],
+                chunk_cout, cin, k, k, k,
+                chunk_cout, seq, k, k, k,
+                chunk_cout, seq, k, k, k, k];
+            [rets addObject:[NSString stringWithFormat:@"y%d", k]];
+        }
+        [mil appendFormat:@"    } -> (%@);\n}\n", [rets componentsJoinedByString:@", "]];
+
+        NSData *milData = [mil dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *wdict = @{@"@model_path/weights/weight.bin": @{@"offset": @0, @"data": wblob}};
+        id desc = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+            (id)g_clsDesc, sel_registerName("modelWithMILText:weights:optionsPlist:"), milData, wdict, nil);
+        if (!desc) return 0;
+        id mdl = ((id (*)(id, SEL, id))objc_msgSend)((id)g_clsModel, sel_registerName("inMemoryModelWithDescriptor:"), desc);
+        if (!mdl) return 0;
+
+        NSString *hexId = ((id (*)(id, SEL))objc_msgSend)(mdl, sel_registerName("hexStringIdentifier"));
+        NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:hexId];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:[tmpDir stringByAppendingPathComponent:@"weights"] withIntermediateDirectories:YES attributes:nil error:nil];
+        [milData writeToFile:[tmpDir stringByAppendingPathComponent:@"model.mil"] atomically:YES];
+        [wblob writeToFile:[tmpDir stringByAppendingPathComponent:@"weights/weight.bin"] atomically:YES];
+
+        NSError *err = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(
+            mdl, sel_registerName("compileWithQoS:options:error:"), 21, @{}, &err);
+        if (ok) {
+            ok = ((BOOL (*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(
+                mdl, sel_registerName("loadWithQoS:options:error:"), 21, @{}, &err);
+        }
+        [fm removeItemAtPath:tmpDir error:nil];
+        if (!ok) return 0;
+
+        part->ioIn = make_surface((size_t)cin * (size_t)seq * 2);
+        IOSurfaceLock(part->ioIn, 0, NULL);
+        memset(IOSurfaceGetBaseAddress(part->ioIn), 0, (size_t)cin * (size_t)seq * 2);
+        IOSurfaceUnlock(part->ioIn, 0, NULL);
+
+        id wIn = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)((id)g_clsIO, sel_registerName("objectWithIOSurface:"), part->ioIn);
+        NSMutableArray *wOuts = [NSMutableArray array];
+        NSMutableArray *oIdxs = [NSMutableArray array];
+        for (int k = 0; k < n_chunks; k++) {
+            part->ioOuts[k] = make_surface((size_t)chunk_cout * (size_t)seq * 2);
+            [wOuts addObject:((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)((id)g_clsIO, sel_registerName("objectWithIOSurface:"), part->ioOuts[k])];
+            [oIdxs addObject:@(k)];
+        }
+        id req = ((id (*)(id, SEL, id, id, id, id, id, id, id))objc_msgSend)(
+            (id)g_clsReq,
+            sel_registerName("requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:"),
+            @[wIn], @[@0], wOuts, oIdxs, nil, nil, @0);
+        part->mdl = (void *)CFBridgingRetain(mdl);
+        part->req = (void *)CFBridgingRetain(req);
+        part->chunk_cout = chunk_cout;
+        part->n_chunks = n_chunks;
+        part->row_offset = row_offset;
+        return 1;
+    }
+}
+
+static void free_vocab_part(AneVocabPart *p) {
+    if (!p || !p->mdl) return;
+    @autoreleasepool {
+        NSError *err = nil;
+        id mdl = (__bridge id)p->mdl;
+        ((BOOL (*)(id, SEL, unsigned int, NSError **))objc_msgSend)(mdl, sel_registerName("unloadWithQoS:error:"), 21, &err);
+        CFRelease(p->mdl);
+        CFRelease(p->req);
+        CFRelease(p->ioIn);
+        for (int k = 0; k < p->n_chunks; k++) {
+            if (p->ioOuts[k]) CFRelease(p->ioOuts[k]);
+        }
+        memset(p, 0, sizeof(*p));
+    }
+}
+
+void *ane_build_vocab_lut4(
+    int Cin, int vocab_rows, const uint8_t *idx_packed,
+    const uint16_t *lut16_f16, const uint16_t *sc_f16, int *out_fast_path
+) {
+    if (!ane_init() || !idx_packed || !lut16_f16 || !sc_f16 || Cin <= 0 || (Cin & 1) != 0 || vocab_rows <= 0) {
+        return NULL;
+    }
+    AneVocabHandle *h = (AneVocabHandle *)calloc(1, sizeof(AneVocabHandle));
+    if (!h) return NULL;
+    h->cin = Cin;
+    h->vocab_rows = vocab_rows;
+    h->seq = 32;
+    h->done_sem = dispatch_semaphore_create(0);
+    atomic_init(&h->done_flag, 1);
+
+    // Try macOS 27+ fast single-conv 2-part layout first (e.g. 2 x 124,160 = 8.6ms total).
+    int half_rows = (vocab_rows + 1) / 2;
+    if ((half_rows & 15) == 0 && half_rows <= 131072) {
+        if (compile_lut4_part(&h->parts[0], Cin, half_rows, 1, 32, 0, vocab_rows, idx_packed, lut16_f16, sc_f16)) {
+            if (compile_lut4_part(&h->parts[1], Cin, half_rows, 1, 32, half_rows, vocab_rows, idx_packed, lut16_f16, sc_f16)) {
+                h->n_parts = 2;
+                h->fast_path = 1;
+                if (out_fast_path) *out_fast_path = 1;
+                return (void *)h;
+            }
+            free_vocab_part(&h->parts[0]);
+        }
+    }
+
+    // Fallback for macOS 15/26 (16k per-conv cap): N parts of 8 x 16,384 (131,072 rows/part).
+    int rows_per_part = 8 * 16384;
+    int n_parts = (vocab_rows + rows_per_part - 1) / rows_per_part;
+    if (n_parts > 4) {
+        free(h);
+        return NULL;
+    }
+    for (int p = 0; p < n_parts; p++) {
+        int r0 = p * rows_per_part;
+        int rem = vocab_rows - r0;
+        int n_ch = (rem + 16383) / 16384;
+        if (n_ch > 8) n_ch = 8;
+        if (!compile_lut4_part(&h->parts[p], Cin, 16384, n_ch, 32, r0, vocab_rows, idx_packed, lut16_f16, sc_f16)) {
+            for (int j = 0; j < p; j++) free_vocab_part(&h->parts[j]);
+            free(h);
+            return NULL;
+        }
+    }
+    h->n_parts = n_parts;
+    h->fast_path = 0;
+    if (out_fast_path) *out_fast_path = 0;
+    return (void *)h;
+}
+
+int ane_vocab_argmax_async(void *vh, const uint16_t *x_bf16, int B) {
+    AneVocabHandle *h = (AneVocabHandle *)vh;
+    if (!h || !x_bf16 || B <= 0 || B > h->seq) return -1;
+    for (int p = 0; p < h->n_parts; p++) {
+        write_bf16_to_iosurface(h->parts[p].ioIn, x_bf16, B, h->cin, h->seq);
+    }
+    h->pending_B = B;
+    atomic_store_explicit(&h->done_flag, 0, memory_order_release);
+    dispatch_async(g_ane_q, ^{
+        @autoreleasepool {
+            int rc = 0;
+            int n = h->pending_B;
+            float best_v[32];
+            int32_t best_i[32];
+            for (int t = 0; t < n; t++) {
+                best_v[t] = -1e30f;
+                best_i[t] = 0;
+            }
+            for (int p = 0; p < h->n_parts; p++) {
+                AneVocabPart *pt = &h->parts[p];
+                id mdl = (__bridge id)pt->mdl;
+                id req = (__bridge id)pt->req;
+                NSError *err = nil;
+                BOOL ok = ((BOOL (*)(id, SEL, unsigned int, id, id, NSError **))objc_msgSend)(
+                    mdl, sel_registerName("evaluateWithQoS:options:request:error:"), 21, @{}, req, &err);
+                if (!ok) {
+                    rc = -2;
+                    break;
+                }
+                int seq = h->seq;
+                for (int k = 0; k < pt->n_chunks; k++) {
+                    int r_base = pt->row_offset + k * pt->chunk_cout;
+                    int rows = h->vocab_rows - r_base;
+                    if (rows <= 0) continue;
+                    if (rows > pt->chunk_cout) rows = pt->chunk_cout;
+                    IOSurfaceLock(pt->ioOuts[k], kIOSurfaceLockReadOnly, NULL);
+                    const _Float16 *src = (const _Float16 *)IOSurfaceGetBaseAddress(pt->ioOuts[k]);
+                    if (n == 2) {
+                        float bv0 = best_v[0], bv1 = best_v[1];
+                        int32_t bi0 = best_i[0], bi1 = best_i[1];
+                        for (int r = 0; r < rows; r++) {
+                            const _Float16 *rp = src + (size_t)r * (size_t)seq;
+                            float v0 = (float)rp[0], v1 = (float)rp[1];
+                            if (v0 > bv0) { bv0 = v0; bi0 = r_base + r; }
+                            if (v1 > bv1) { bv1 = v1; bi1 = r_base + r; }
+                        }
+                        best_v[0] = bv0; best_i[0] = bi0;
+                        best_v[1] = bv1; best_i[1] = bi1;
+                    } else if (n == 1) {
+                        float bv = best_v[0];
+                        int32_t bi = best_i[0];
+                        for (int r = 0; r < rows; r++) {
+                            float v = (float)src[(size_t)r * (size_t)seq];
+                            if (v > bv) { bv = v; bi = r_base + r; }
+                        }
+                        best_v[0] = bv; best_i[0] = bi;
+                    } else {
+                        for (int r = 0; r < rows; r++) {
+                            const _Float16 *rp = src + (size_t)r * (size_t)seq;
+                            for (int t = 0; t < n; t++) {
+                                float v = (float)rp[t];
+                                if (v > best_v[t]) { best_v[t] = v; best_i[t] = r_base + r; }
+                            }
+                        }
+                    }
+                    IOSurfaceUnlock(pt->ioOuts[k], kIOSurfaceLockReadOnly, NULL);
+                }
+            }
+            for (int t = 0; t < n; t++) h->out_ids_buf[t] = best_i[t];
+            h->async_rc = rc;
+            atomic_store_explicit(&h->done_flag, 1, memory_order_release);
+            dispatch_semaphore_signal(h->done_sem);
+        }
+    });
+    return 0;
+}
+
+int ane_vocab_poll(void *vh) {
+    AneVocabHandle *h = (AneVocabHandle *)vh;
+    if (!h) return 1;
+    return atomic_load_explicit(&h->done_flag, memory_order_acquire);
+}
+
+int ane_vocab_wait(void *vh, int32_t *out_ids, int B) {
+    AneVocabHandle *h = (AneVocabHandle *)vh;
+    if (!h) return -1;
+    dispatch_semaphore_wait(h->done_sem, DISPATCH_TIME_FOREVER);
+    if (h->async_rc == 0 && out_ids && B > 0) {
+        int n = B < h->pending_B ? B : h->pending_B;
+        memcpy(out_ids, h->out_ids_buf, (size_t)n * sizeof(int32_t));
+    }
+    return h->async_rc;
+}
+
+void ane_vocab_free(void *vh) {
+    AneVocabHandle *h = (AneVocabHandle *)vh;
+    if (!h) return;
+    for (int p = 0; p < h->n_parts; p++) {
+        free_vocab_part(&h->parts[p]);
+    }
+    free(h);
 }
