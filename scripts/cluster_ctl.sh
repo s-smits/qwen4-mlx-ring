@@ -21,12 +21,12 @@ WIRE_MODE="${WIRE_MODE:-wht665}"
 KV_BITS="${KV_BITS:-8}"
 R2_KV_BITS="${R2_KV_BITS:-4}"
 R3_KV_BITS="${R3_KV_BITS:-8}"
-DRAFT_LM_HEAD_BITS="${DRAFT_LM_HEAD_BITS:-3}"
+DRAFT_LM_HEAD_BITS="${DRAFT_LM_HEAD_BITS:-4}"
 MAX_CONCURRENCY="${MAX_CONCURRENCY:-16}"
 MAX_RING_INFLIGHT="${MAX_RING_INFLIGHT:-16}"
 MAX_ACTIVE_TOKENS="${MAX_ACTIVE_TOKENS:-540672}"
 PLE_INTERLEAVED="${PLE_INTERLEAVED:-1}"
-PLE_CACHE_ROWS="${PLE_CACHE_ROWS:-65536}"
+PLE_CACHE_ROWS="${PLE_CACHE_ROWS:-524288}"
 QWEN4_TCP_CONNS="${QWEN4_TCP_CONNS:-4}"
 QWEN4_TCP_QOS="${QWEN4_TCP_QOS:-vo}"
 QWEN4_TCP_BUF_KB="${QWEN4_TCP_BUF_KB:-2048}"
@@ -125,8 +125,13 @@ case "$cmd" in
       host="${HOSTS[$i]}"
       rank="${RANKS[$i]}"
       cmd_args="${CMDS[$i]}"
+      if [ "$rank" = "rank2" ] || [ "$rank" = "rank3" ]; then
+        WIRED_CMD="sudo -n sysctl -w iogpu.wired_limit_mb=5632 >/dev/null 2>&1 || true;"
+      else
+        WIRED_CMD=""
+      fi
       nohup ssh -n "${SSH_OPTS[@]}" -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$host" \
-        "mkdir -p $REMOTE_DIR/pids $REMOTE_DIR/logs; echo \$\$ > $REMOTE_DIR/pids/$rank.pid; sudo -n renice -n -10 \$\$ >/dev/null 2>&1 || true; sudo -n sysctl -w net.inet.tcp.local_slowstart_flightsize=32 >/dev/null 2>&1 || true; exec caffeinate -i -s env QWEN4_ZINC_MOE=$QWEN4_ZINC_MOE QWEN4_TCP_CONNS=$QWEN4_TCP_CONNS QWEN4_TCP_QOS=$QWEN4_TCP_QOS QWEN4_TCP_BUF_KB=$QWEN4_TCP_BUF_KB QWEN4_ASYNC_EVAL_STRIDE=$QWEN4_ASYNC_EVAL_STRIDE PYTHONPATH=$REMOTE_DIR/vendor:$REMOTE_DIR/src $REMOTE_PYTHON -u $REMOTE_DIR/$cmd_args > $REMOTE_DIR/logs/$rank.log 2>&1" \
+        "mkdir -p $REMOTE_DIR/pids $REMOTE_DIR/logs; echo \$\$ > $REMOTE_DIR/pids/$rank.pid; sudo -n renice -n -10 \$\$ >/dev/null 2>&1 || true; sudo -n sysctl -w net.inet.tcp.local_slowstart_flightsize=32 >/dev/null 2>&1 || true; $WIRED_CMD exec caffeinate -i -s env QWEN4_ZINC_MOE=$QWEN4_ZINC_MOE QWEN4_TCP_CONNS=$QWEN4_TCP_CONNS QWEN4_TCP_QOS=$QWEN4_TCP_QOS QWEN4_TCP_BUF_KB=$QWEN4_TCP_BUF_KB QWEN4_ASYNC_EVAL_STRIDE=$QWEN4_ASYNC_EVAL_STRIDE PYTHONPATH=$REMOTE_DIR/vendor:$REMOTE_DIR/src $REMOTE_PYTHON -u $REMOTE_DIR/$cmd_args > $REMOTE_DIR/logs/$rank.log 2>&1" \
         >/dev/null 2>&1 < /dev/null &
       echo $! > "$PID_DIR/ssh_$rank.pid"
       printf "[%-10s %s] ssh_pid=%s\n" "$host" "$rank" "$!"

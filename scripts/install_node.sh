@@ -40,15 +40,15 @@ cp -R "$TMP_DIR/omlx/src/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/mo
       "$VENDOR_DIR/mlx_vlm/models/qwen4_exp"
 
 echo "=== 4/5 Building native ARM64 NEON + GCD fast_wire codec (src/libfast_wire.dylib) ==="
-clang -O3 -mcpu=apple-m1 -shared -fPIC \
+/usr/bin/clang -isysroot "$(xcrun --show-sdk-path)" -O3 -arch arm64 -dynamiclib -fblocks \
   -o "$REPO_ROOT/src/libfast_wire.dylib" \
-  "$REPO_ROOT/src/fast_wire.c" -lm
+  "$REPO_ROOT/src/fast_wire.c"
 codesign -s - --force "$REPO_ROOT/src/libfast_wire.dylib"
 
 echo "=== 5/5 Verifying MLX Metal + runtime imports ==="
 PYTHONPATH="$VENDOR_DIR:$REPO_ROOT/src" "$VENV_DIR/bin/python" -c '
 import mlx.core as mx
-import protocol, gathered_qkv, stage_model, zinc_kernels
+import protocol, gathered_qkv, ple_store, sampling, http_server, stage_model, zinc_kernels
 from mlx_vlm.models.qwen4_exp import qsa_fast, hc_fused
 print("OK: mlx", mx.__version__, "| device:", mx.default_device(), "| fast_wire:", protocol._FAST_WIRE_LIB is not None)
 '
