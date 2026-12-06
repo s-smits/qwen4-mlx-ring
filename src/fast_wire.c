@@ -8,9 +8,10 @@
  *
  * Build:
  *   clang -O3 -mcpu=apple-m1 -isysroot "$(xcrun --show-sdk-path)" -shared -fPIC \
- *         -o libfast_wire.dylib fast_wire.c -lm && codesign -s - --force libfast_wire.dylib
+ *         -o libfast_wire.dylib fast_wire.c -lm -lcompression && codesign -s - --force libfast_wire.dylib
  */
 #include <arm_neon.h>
+#include <compression.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <math.h>
@@ -881,5 +882,90 @@ int ple_pread_dequant_q4_bf16(
     });
     return atomic_load(&err_flag);
 }
+
+/* ==========================================================================
+ * CPU Prompt-Lookup Suffix Drafter (< 15 us over 65k+ tokens)
+ * Searches backwards from most-recent tokens for longest n-gram match
+ * (n = max_n .. min_n) and copies up to k_out following tokens into out_drafts.
+ * ========================================================================== */
+
+static inline int32_t scan_suffix_range(
+    const int32_t *tokens,
+    size_t len,
+    size_t start_lo,
+    size_t start_hi,
+    size_t n,
+    int32_t k_out,
+    int32_t *out_drafts
+) {
+    if (start_hi < start_lo || n < 2) return 0;
+    const int32_t t_last = tokens[len - 1];
+    const int32_t t_prev = tokens[len - 2];
+    const int32_t t_first = tokens[len - n];
+    const size_t n_m1 = n - 1;
+    const size_t n_m2 = n - 2;
+    const int32_t *needle = tokens + (len - n);
+
+    for (size_t i = start_hi + 1; i-- > start_lo; ) {
+        if (tokens[i + n_m1] == t_last && tokens[i + n_m2] == t_prev && tokens[i] == t_first) {
+            if (n <= 3 || memcmp(tokens + i + 1, needle + 1, (n - 3) * sizeof(int32_t)) == 0) {
+                size_t avail = len - (i + n);
+                if (avail == 0) continue;
+                int32_t take = (avail < (size_t)k_out) ? (int32_t)avail : k_out;
+                memcpy(out_drafts, tokens + i + n, (size_t)take * sizeof(int32_t));
+                return take;
+            }
+        }
+    }
+    return 0;
+}
+
+int32_t prompt_lookup_draft(
+    const int32_t *tokens,
+    size_t len,
+    int32_t min_n,
+    int32_t max_n,
+    int32_t k_out,
+    int32_t *out_drafts
+) {
+    if (!tokens || !out_drafts || k_out <= 0 || min_n < 2) return 0;
+    if (max_n < min_n) max_n = min_n;
+    if (max_n > 16) max_n = 16;
+    if (len < (size_t)min_n + 1u) return 0;
+
+    for (int32_t n = max_n; n >= min_n; --n) {
+        size_t nu = (size_t)n;
+        if (len < nu + 1u) continue;
+        size_t hi = len - nu - 1u;
+        /* Scan the most recent 65,536 positions first (covers recent code/turns) */
+        size_t lo = (hi > 65536u) ? (hi - 65536u) : 0u;
+        int32_t got = scan_suffix_range(tokens, len, lo, hi, nu, k_out, out_drafts);
+        if (got > 0) return got;
+        /* For very long prompts (>65k), also scan the first 8,192 header/document tokens */
+        if (lo > 0u) {
+            size_t head_hi = lo - 1u;
+            if (head_hi > 8192u) head_hi = 8192u;
+            got = scan_suffix_range(tokens, len, 0u, head_hi, nu, k_out, out_drafts);
+            if (got > 0) return got;
+        }
+    }
+    return 0;
+}
+
+/* ==========================================================================
+ * Apple libcompression SIMD LZ4 wrappers for NVMe Prefix-Cache Tier
+ * Returns compressed/decompressed byte count (>0), or 0 on error/overflow.
+ * ========================================================================== */
+
+size_t lz4_compress_buf(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
+    if (!src || !dst || src_len == 0 || dst_cap == 0) return 0;
+    return compression_encode_buffer(dst, dst_cap, src, src_len, NULL, COMPRESSION_LZ4);
+}
+
+size_t lz4_decompress_buf(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
+    if (!src || !dst || src_len == 0 || dst_cap == 0) return 0;
+    return compression_decode_buffer(dst, dst_cap, src, src_len, NULL, COMPRESSION_LZ4);
+}
+
 
 

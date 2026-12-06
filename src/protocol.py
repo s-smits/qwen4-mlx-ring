@@ -33,6 +33,7 @@ MSG_PING = 3            # Ring latency probe
 MSG_PONG = 4            # Ring latency reply
 MSG_RESTORE_PREFIX = 5  # Restore old req_id's prefix snapshot as aux (new_req_id)
 MSG_STEP_BATCH = 6      # Batched heterogeneous-context decode step (B >= 2 sharing L)
+MSG_SPILL_PREFIX = 7    # Spill old req_id's prefix snapshot from RAM to LZ4 NVMe warm tier
 
 # Header flags bitmask: bits 0..3 control flags, bits 4..6 wire mode ID (0..5)
 FLAG_VERIFY = 1 << 0

@@ -25,9 +25,10 @@ for _p in (str(_CLUSTER_DIR / "vendor"), str(_CLUSTER_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from prefix_disk import DiskPrefixStore  # noqa: E402
 from protocol import (  # noqa: E402
     FLAG_FAST_VERIFY, FLAG_RESTORE_OK, FLAG_SAVE_PREFIX, FLAG_VERIFY, FLAG_WIRE_ANY,
-    MSG_PING, MSG_PONG, MSG_RESET, MSG_RESTORE_PREFIX, MSG_STEP, MSG_STEP_BATCH,
+    MSG_PING, MSG_PONG, MSG_RESET, MSG_RESTORE_PREFIX, MSG_SPILL_PREFIX, MSG_STEP, MSG_STEP_BATCH,
     connect_with_retry, decode_commit_aux, materialize_tensors_mx, pack_h_bf16_cpu,
     read_swap_used_mb, recv_msg, send_msg, tune_socket, unpack_batch_payload,
     unpack_batch_payload_np, unpack_tensors, unpack_tensors_np, wire_mode_from_flags,
@@ -130,8 +131,11 @@ def _start_tcp_reader(
                         return None
                     if mtype == MSG_RESTORE_PREFIX:
                         ple_hist.pop(rid, None); ple_pending.pop(rid, None)
-                        if (snap := ple_snaps.pop(rid, None)) is not None: ple_hist[aux] = list(snap)
+                        if (snap := ple_snaps.get(rid)) is not None: ple_hist[aux] = list(snap)
                         else: ple_hist.pop(aux, None)
+                        return None
+                    if mtype == MSG_SPILL_PREFIX:
+                        ple_hist.pop(rid, None); ple_pending.pop(rid, None)
                         return None
                     if mtype == MSG_STEP:
                         np_t, _ = unpacked; items_list = [(rid, 0, aux)]
@@ -174,7 +178,7 @@ def _start_tcp_reader(
                             unpacked = unpack_tensors_np(pl); pre_ple = _prepare_ple(mtype, fl, rid, aux, unpacked)
                         elif mtype == MSG_STEP_BATCH and pl:
                             unpacked = unpack_batch_payload_np(pl); pre_ple = _prepare_ple(mtype, fl, rid, aux, unpacked)
-                        elif mtype in (MSG_RESET, MSG_RESTORE_PREFIX):
+                        elif mtype in (MSG_RESET, MSG_RESTORE_PREFIX, MSG_SPILL_PREFIX):
                             _prepare_ple(mtype, fl, rid, aux, True)
                     work_q.put((time.perf_counter(), msg, unpacked, pre_ple))
             except Exception as exc:
@@ -253,6 +257,7 @@ def run_worker(
     caches_by_req: Dict[int, list] = {}
     pending_tx: Dict[int, Tuple[Any, int]] = {}
     prefix_snaps: Dict[int, list] = {}
+    prefix_disk = DiskPrefixStore(_CLUSTER_DIR / "prefix_disk_cache", rank, kv_bits)
     last_swap_sample = [0.0, -1.0]
 
     def get_cache(rid: int) -> list:
@@ -302,10 +307,23 @@ def run_worker(
                     for rid_k in list(caches_by_req.keys()):
                         evict_req(rid_k)
                     pending_tx.clear(); caches_by_req.clear(); prefix_snaps.clear()
+                    prefix_disk.clear()
                 else:
                     evict_req(req_id)
+                    prefix_disk.evict(req_id)
                 mx.clear_cache()
                 if rank in (1, 2): down_sender.send(MSG_RESET, req_id, step_id, aux, flags, b"")
+                return
+            if msg_type == MSG_SPILL_PREFIX:
+                tx_info, old_c, snap = pending_tx.pop(req_id, None), caches_by_req.pop(req_id, None), prefix_snaps.pop(req_id, None)
+                if tx_info is not None and old_c is not None:
+                    try: model.abort_speculative(old_c, tx_info[0])
+                    except Exception: pass
+                if old_c is not None and snap is not None:
+                    prefix_disk.spill_async(req_id, old_c, snap)
+                del old_c, snap
+                mx.clear_cache()
+                if rank in (1, 2): down_sender.send(MSG_SPILL_PREFIX, req_id, step_id, aux, flags, b"")
                 return
             if msg_type == MSG_RESTORE_PREFIX:
                 tx_info, old_c, snap = pending_tx.pop(req_id, None), caches_by_req.pop(req_id, None), prefix_snaps.pop(req_id, None)
@@ -313,13 +331,20 @@ def run_worker(
                     try: model.abort_speculative(old_c, tx_info[0])
                     except Exception: pass
                 out_flags = flags
-                if (flags & FLAG_RESTORE_OK) and old_c is not None and snap is not None:
-                    caches_by_req[aux] = model.restore_prefix(old_c, snap); mx.clear_cache()
+                if flags & FLAG_RESTORE_OK:
+                    if old_c is not None and snap is not None:
+                        caches_by_req[aux] = model.restore_prefix(old_c, snap); mx.clear_cache()
+                    else:
+                        loaded = prefix_disk.load(req_id, model.make_cache)
+                        if loaded is not None:
+                            caches_by_req[aux] = loaded["caches"]; mx.clear_cache()
+                        else:
+                            out_flags &= ~FLAG_RESTORE_OK
+                            evict_req(aux)
+                            print(f"[rank{rank}] WARNING: missing prefix snap (RAM+NVMe) for req={req_id} -> {aux}", flush=True)
                 else:
                     out_flags &= ~FLAG_RESTORE_OK
                     evict_req(aux)
-                    if old_c is None or snap is None:
-                        print(f"[rank{rank}] WARNING: missing prefix snap for req={req_id} -> {aux}", flush=True)
                 down_sender.send(MSG_RESTORE_PREFIX, req_id, step_id, aux, out_flags, b"")
                 return
 
