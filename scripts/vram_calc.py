@@ -94,6 +94,18 @@ PRESETS: Dict[str, dict] = {
         "ram_gb": [16, 16, 8, 8],
         "kv_bits": [8, 8, 4, 4],
     },
+    "balanced-10-12-9-9-q84": {
+        "desc": "4-Air balanced 10/12/9/9 (R2=9L Q4, R3=9L K8/V4; 2 QSA/8G Air, 5.63/6.00 GiB @ 4x128Ki)",
+        "split": [10, 12, 9, 9],
+        "ram_gb": [16, 16, 8, 8],
+        "kv_bits": [8, 8, 4, 84],
+    },
+    "balanced-10-12-9-9-q4": {
+        "desc": "4-Air balanced 10/12/9/9 (R2=9L Q4, R3=9L Q4; 2 QSA/8G Air, 5.38/6.00 GiB @ 4x128Ki)",
+        "split": [10, 12, 9, 9],
+        "ram_gb": [16, 16, 8, 8],
+        "kv_bits": [8, 8, 4, 4],
+    },
     "topo-f-9-14-9-8": {
         "desc": "4-Air 9/14/9/8 reshard (R2=9 layers Q4, R3=8 layers Q8)",
         "split": [9, 14, 9, 8],

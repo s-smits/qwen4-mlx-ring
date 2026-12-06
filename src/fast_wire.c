@@ -12,10 +12,13 @@
  */
 #include <arm_neon.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
 static inline float fp16_to_f32(uint16_t h) {
     union { uint16_t u; _Float16 f; } v = { .u = h };
@@ -753,4 +756,130 @@ int32_t detect_thinking_loop(const int32_t *tail, size_t m) {
     }
     return 0;
 }
+
+/* ==========================================================================
+ * Parallel pread + ARM64 NEON Q4 affine -> BF16 dequant for cold PLE rows.
+ * Row layout: [packed_u8: row_width/2 B][scales_bf16: groups*2 B][biases_bf16: groups*2 B]
+ * Exact non-FMA float32 mul+add + RNE BF16 rounding (0 ULP vs NumPy reference).
+ * ========================================================================== */
+
+static inline int pread_full(int fd, uint8_t *buf, size_t nbytes, off_t off) {
+    size_t got = 0;
+    while (got < nbytes) {
+        ssize_t r = pread(fd, buf + got, nbytes - got, off + (off_t)got);
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static inline void dequant_ple_q4_row_bf16(
+    const uint8_t *raw,
+    uint32_t row_width,
+    uint32_t group_size,
+    uint16_t *out_bf16
+) {
+#pragma clang fp contract(off)
+    const uint32_t packed_bytes = row_width >> 1;
+    const uint32_t groups = row_width / group_size;
+    const uint8_t *scales_ptr = raw + packed_bytes;
+    const uint8_t *biases_ptr = scales_ptr + groups * 2u;
+    const uint8x8_t mask_lo = vdup_n_u8(0x0Fu);
+    const uint32x4_t c_7fff = vdupq_n_u32(0x7FFFu);
+    const uint32x4_t c_1    = vdupq_n_u32(1u);
+
+    for (uint32_t g = 0; g < groups; ++g) {
+        uint16_t s_u16, b_u16;
+        memcpy(&s_u16, scales_ptr + g * 2u, 2);
+        memcpy(&b_u16, biases_ptr + g * 2u, 2);
+        uint32_t s_u32 = (uint32_t)s_u16 << 16;
+        uint32_t b_u32 = (uint32_t)b_u16 << 16;
+        float s_f32, b_f32;
+        memcpy(&s_f32, &s_u32, 4);
+        memcpy(&b_f32, &b_u32, 4);
+        const float32x4_t sv = vdupq_n_f32(s_f32);
+        const float32x4_t bv = vdupq_n_f32(b_f32);
+
+        const uint32_t col_base = g * group_size;
+        const uint8_t *p = raw + (col_base >> 1);
+        uint16_t *dst = out_bf16 + col_base;
+        for (uint32_t i = 0; i < group_size; i += 8) {
+            /* 4 packed bytes -> 8 interleaved nibbles [lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3] */
+            uint32_t pk4;
+            memcpy(&pk4, p + (i >> 1), 4);
+            uint8x8_t vpk = vreinterpret_u8_u32(vdup_n_u32(pk4));
+            uint8x8_t vlo = vand_u8(vpk, mask_lo);
+            uint8x8_t vhi = vshr_n_u8(vpk, 4);
+            uint8x8_t vint = vzip1_u8(vlo, vhi);
+            uint16x8_t u16 = vmovl_u8(vint);
+            float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16)));
+            float32x4_t f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16)));
+            float32x4_t r0 = vaddq_f32(vmulq_f32(f0, sv), bv);
+            float32x4_t r1 = vaddq_f32(vmulq_f32(f1, sv), bv);
+            uint32x4_t u0 = vreinterpretq_u32_f32(r0);
+            uint32x4_t u1 = vreinterpretq_u32_f32(r1);
+            uint32x4_t b0 = vaddq_u32(c_7fff, vandq_u32(vshrq_n_u32(u0, 16), c_1));
+            uint32x4_t b1 = vaddq_u32(c_7fff, vandq_u32(vshrq_n_u32(u1, 16), c_1));
+            uint16x4_t h0 = vmovn_u32(vshrq_n_u32(vaddq_u32(u0, b0), 16));
+            uint16x4_t h1 = vmovn_u32(vshrq_n_u32(vaddq_u32(u1, b1), 16));
+            vst1q_u16(dst + i, vcombine_u16(h0, h1));
+        }
+    }
+}
+
+int ple_pread_dequant_q4_bf16(
+    int fd,
+    const int64_t *rids,
+    size_t n_rows,
+    uint32_t row_stride,
+    uint32_t row_width,
+    uint32_t group_size,
+    int allow_parallel,
+    uint16_t *out_bf16
+) {
+    if (n_rows == 0) return 0;
+    if (fd < 0 || !rids || !out_bf16) return -1;
+    if (row_width == 0 || group_size == 0 || (group_size & 7u) != 0 || (row_width % group_size) != 0) return -1;
+    uint32_t expected_stride = (row_width >> 1) + 4u * (row_width / group_size);
+    if (row_stride != expected_stride || row_stride > 4096u) return -1;
+
+    if (!allow_parallel || n_rows <= 4) {
+        uint8_t buf[4096];
+        for (size_t i = 0; i < n_rows; ++i) {
+            if (rids[i] < 0) return -1;
+            off_t off = (off_t)rids[i] * (off_t)row_stride;
+            if (pread_full(fd, buf, row_stride, off) != 0) return -1;
+            dequant_ple_q4_row_bf16(buf, row_width, group_size, out_bf16 + i * row_width);
+        }
+        return 0;
+    }
+
+    size_t n_chunks = n_rows < 16 ? n_rows : 16;
+    __block atomic_int err_flag = 0;
+    dispatch_apply(n_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+        uint8_t buf[4096];
+        size_t s = (c * n_rows) / n_chunks;
+        size_t e = ((c + 1) * n_rows) / n_chunks;
+        for (size_t i = s; i < e; ++i) {
+            if (atomic_load_explicit(&err_flag, memory_order_relaxed) != 0) return;
+            if (rids[i] < 0) {
+                atomic_store_explicit(&err_flag, -1, memory_order_relaxed);
+                return;
+            }
+            off_t off = (off_t)rids[i] * (off_t)row_stride;
+            if (pread_full(fd, buf, row_stride, off) != 0) {
+                atomic_store_explicit(&err_flag, -1, memory_order_relaxed);
+                return;
+            }
+            dequant_ple_q4_row_bf16(buf, row_width, group_size, out_bf16 + i * row_width);
+        }
+    });
+    return atomic_load(&err_flag);
+}
+
 

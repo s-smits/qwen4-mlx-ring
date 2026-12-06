@@ -425,28 +425,53 @@ class Qwen4StageModel(nn.Module):
                 if trim_n > 0:
                     for c, _ in tx["qsa_offsets"]:
                         c.trim(trim_n)
+                rolled_eval: List[mx.array] = []
                 for c in flat:
                     rec = getattr(c, "_batch_spec_gdn", None)
                     if rec is not None:
                         delattr(c, "_batch_spec_gdn")
                         if keep_len < block_size:
-                            conv_b, mqkv_b, bi, stacked, ks_m1 = rec
-                            ci = mx.concatenate([conv_b[bi : bi + 1], mqkv_b[bi : bi + 1]], axis=1)
-                            c.cache[0] = ci[:, keep_len : keep_len + ks_m1, :]
-                            c.cache[1] = stacked[bi : bi + 1, keep_len - 1, :, :, :]
-                            for a in ("_batch_conv_ref", "_batch_ssm_ref"):
-                                if hasattr(c, a):
-                                    delattr(c, a)
-                            if keep_len == 1:
-                                st0 = stacked[:, 0, :, :, :]
-                                c._batch_ssm_ref = (c.cache[1], st0, bi, int(st0.shape[0]))
+                            if rec[0] == "deferred":
+                                _, conv_b, mqkv_b, bi, state_in_b, q_b, k_b, v_b, a_b, b_b, A_log, dt_bias, ks_m1 = rec
+                                if keep_len <= 0:
+                                    c.cache[0] = conv_b[bi : bi + 1]
+                                    c.cache[1] = state_in_b[bi : bi + 1]
+                                else:
+                                    from mlx_vlm.models.qwen3_5.gated_delta import gated_delta_update
+                                    ci = mx.concatenate([conv_b[bi : bi + 1], mqkv_b[bi : bi + 1]], axis=1)
+                                    c.cache[0] = ci[:, keep_len : keep_len + ks_m1, :]
+                                    _, rolled_state = gated_delta_update(
+                                        q_b[bi : bi + 1, :keep_len], k_b[bi : bi + 1, :keep_len],
+                                        v_b[bi : bi + 1, :keep_len], a_b[bi : bi + 1, :keep_len],
+                                        b_b[bi : bi + 1, :keep_len], A_log, dt_bias,
+                                        state=state_in_b[bi : bi + 1], mask=None, use_kernel=True,
+                                    )
+                                    c.cache[1] = rolled_state
+                                    rolled_eval.append(c.cache[0])
+                                    rolled_eval.append(rolled_state)
+                                for a_attr in ("_batch_conv_ref", "_batch_ssm_ref"):
+                                    if hasattr(c, a_attr):
+                                        delattr(c, a_attr)
+                            else:
+                                conv_b, mqkv_b, bi, stacked, ks_m1 = rec
+                                ci = mx.concatenate([conv_b[bi : bi + 1], mqkv_b[bi : bi + 1]], axis=1)
+                                c.cache[0] = ci[:, keep_len : keep_len + ks_m1, :]
+                                c.cache[1] = stacked[bi : bi + 1, keep_len - 1, :, :, :]
+                                for a_attr in ("_batch_conv_ref", "_batch_ssm_ref"):
+                                    if hasattr(c, a_attr):
+                                        delattr(c, a_attr)
+                                if keep_len == 1:
+                                    st0 = stacked[:, 0, :, :, :]
+                                    c._batch_ssm_ref = (c.cache[1], st0, bi, int(st0.shape[0]))
                     snap = getattr(c, "_qwen4_exp_ple_speculative_state", None)
                     if snap is not None:
                         _Qwen4LangCls._validate_ple_snapshot(snap, [accepted])
                         _Qwen4LangCls._restore_ple_state(c, snap, [accepted])
-                        for a in ("_batch_ple_ref_2", "_batch_ple_ref_3"):
-                            if hasattr(c, a):
-                                delattr(c, a)
+                        for a_attr in ("_batch_ple_ref_2", "_batch_ple_ref_3"):
+                            if hasattr(c, a_attr):
+                                delattr(c, a_attr)
+                if rolled_eval:
+                    mx.eval(*rolled_eval)
             finally:
                 _Qwen4LangCls._discard_ple_snapshots(flat)
             return
@@ -699,21 +724,21 @@ class Qwen4StageModel(nn.Module):
         state_in = Qwen4StageModel._reuse_paired_state(
             c_list, "_batch_ssm_ref", 1, B, lambda: mx.zeros((1, gdn.num_v_heads, gdn.head_v_dim, gdn.head_k_dim), dtype=mx.float32)
         )
-        if state_steps > 0:
-            out, final_state, stacked_states = gated_delta_update_with_states(
-                q, k, v, a, b, gdn.A_log, gdn.dt_bias, state=state_in, mask=None, use_kernel=True, state_steps=state_steps
-            )
-        else:
-            out, final_state = gated_delta_update(
-                q, k, v, a, b, gdn.A_log, gdn.dt_bias, state=state_in, mask=None, use_kernel=True
-            )
-            stacked_states = None
+        # Deferred speculative GDN rollback: always run the fast packed Metal kernel without
+        # writing intermediate per-step states (saves 4-8 MiB DRAM/layer/round). On the ~10%
+        # of verify steps that partially reject, commit_speculative replays only keep_len steps
+        # from state_in (bit-exact to eager stacked_states).
+        out, final_state = gated_delta_update(
+            q, k, v, a, b, gdn.A_log, gdn.dt_bias, state=state_in, mask=None, use_kernel=True
+        )
         for bi, c in enumerate(c_list):
             c.cache[0], c.cache[1] = new_conv[bi : bi + 1], final_state[bi : bi + 1]
             c._batch_conv_ref = (c.cache[0], new_conv, bi, B)
             c._batch_ssm_ref = (c.cache[1], final_state, bi, B)
-            if stacked_states is not None:
-                c._batch_spec_gdn = (conv_state, mixed_qkv, bi, stacked_states, ks_m1)
+            if state_steps > 0:
+                c._batch_spec_gdn = (
+                    "deferred", conv_state, mixed_qkv, bi, state_in, q, k, v, a, b, gdn.A_log, gdn.dt_bias, ks_m1
+                )
         cno = getattr(gdn, "_compiled_norm_out", None)
         return cno(out, z) if cno is not None else gdn.out_proj(gdn.norm(out, z).reshape(B, S, -1))
 

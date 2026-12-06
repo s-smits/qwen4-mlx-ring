@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import concurrent.futures
+import ctypes
 import json
 import os
 import struct
@@ -18,6 +19,32 @@ from typing import Dict, List, Optional
 
 import mlx.core as mx
 import numpy as np
+
+
+def _load_ple_c_lib():
+    p = Path(__file__).resolve().parent / "libfast_wire.dylib"
+    if not p.is_file():
+        return None
+    try:
+        lib = ctypes.CDLL(str(p))
+        fn = lib.ple_pread_dequant_q4_bf16
+        fn.argtypes = [
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint16),
+        ]
+        fn.restype = ctypes.c_int
+        return fn
+    except Exception:
+        return None
+
+
+_C_PLE_PREAD_DEQUANT = _load_ple_c_lib()
 
 
 class ParallelPreadPLEStore:
@@ -131,6 +158,21 @@ class ParallelPreadPLEStore:
 
     def _fetch_and_dequant(self, missing_ids: List[int], allow_fanout: bool = True) -> np.ndarray:
         n_miss = len(missing_ids)
+        if _C_PLE_PREAD_DEQUANT is not None and self._fd is not None and self.row_stride <= 4096 and (self._group_size & 7) == 0:
+            rids_arr = np.asarray(missing_ids, dtype=np.int64)
+            out = np.empty((n_miss, self.row_width), dtype=np.uint16)
+            rc = _C_PLE_PREAD_DEQUANT(
+                int(self._fd),
+                rids_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                n_miss,
+                self.row_stride,
+                self.row_width,
+                self._group_size,
+                1 if (allow_fanout and self._workers > 1) else 0,
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            )
+            if rc == 0:
+                return out
         if not allow_fanout or n_miss <= 4 or self._workers == 1 or self._pool is None:
             fetched = self._pread_chunk(missing_ids)
         else:
