@@ -16,7 +16,7 @@ from sampling import normalize_messages
 MAX_CONTEXT_TOKENS = 131072
 
 _CONFIG_BOUNDS = (
-    ("max_ring_inflight", 1, 16, int), ("max_concurrency", 1, 16, int), ("max_active_tokens", 4096, 1048576, int),
+    ("max_ring_inflight", 1, 32, int), ("max_concurrency", 1, 32, int), ("max_active_tokens", 4096, 1048576, int),
     ("default_min_cum_prob", 0.0, 0.99, float), ("default_temperature", 0.0, 2.0, float),
     ("default_top_p", 0.01, 1.0, float), ("default_top_k", 0, 500, int), ("default_min_p", 0.0, 0.99, float),
     ("default_dry_multiplier", 0.0, 5.0, float), ("default_dry_base", 1.0, 4.0, float),
