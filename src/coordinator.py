@@ -2,18 +2,18 @@
 """Rank 0 Coordinator for the 4-Node Qwen4-35B-A3B-oQ4e-mtp Distributed MLX Ring.
 
 Key capabilities:
-  - Dedicated single MLX engine thread (Metal thread-safe) + async 4-slot TCP ring
-  - Topology F default (10/14/8/8 for 16/16/8/8 GB RAM):
-      Rank 0 (16 GB): Coda layers 30..39 + embed copy + mixer + lm_head + MTP (3-bit draft head)
+  - Dedicated single MLX engine thread (Metal thread-safe) + 4-socket striped async TCP ring
+  - Topology F default (10/14/8/8 or 9/14/9/8 for 16/16/8/8 GB RAM):
+      Rank 0 (16 GB): Coda layers + embed copy + mixer + lm_head + MTP (draft head)
       Rank 1 (16 GB): Prelude embed + layers 0..13 + SSD-mmap PLE
-      Rank 2 ( 8 GB): Layers 14..21 (2 QSA, kv4)
-      Rank 3 ( 8 GB): Layers 22..29 (2 QSA, kv8) -> Rank 0
+      Rank 2 ( 8 GB): Middle layers (2 QSA, kv4)
+      Rank 3 ( 8 GB): Middle layers (2 QSA, kv8) -> Rank 0
   - Native Lightning MTP (1-layer QSA head) + batched K=1 verification + Prompt-Lookup hybrid
   - Exact GDN + QSA + PLE speculative verification & rollback across all 4 nodes
-  - WHT64-int5 activation wire compression (-36% bytes vs int8) + WMM VO socket QoS
+  - WHT64 activation wire compression (default wht665) + WMM VO socket QoS + 4-socket TCP striping
   - Distributed KV + GDN + PLE + MTP Prefix Caching
   - Qwen4 sampling (T=0.7, top_p=0.95, top_k=20) + DRY anti-looping + Thinking-Budget (`</think>` close)
-  - Streaming `<think>` / `<tool_call>` XML parser + `/v1/chat/completions` + `/health` + 120s watchdog
+  - Streaming `<think>` / `<tool_call>` XML parser + `/v1/chat/completions` + `/tap` SSE + `/health` + 120s watchdog
 """
 from __future__ import annotations
 
@@ -68,6 +68,7 @@ from protocol import (  # noqa: E402
     materialize_tensors_mx,
     pack_batch_payload,
     pack_tensors,
+    pack_tokens_batch_np,
     recv_msg,
     send_msg,
     tune_socket,
@@ -439,6 +440,7 @@ class ActiveRequest:
     prompt_lookup_hits: int = 0
     prompt_lookup_cooldown: int = 0
     last_draft_from_lookup: bool = False
+    prompt_ngram_idx: Optional[Dict[Tuple[int, int, int, int], int]] = None
     rounds: int = 0
 
     busy: bool = False
@@ -535,7 +537,7 @@ class DistributedQwen4Coordinator:
         self.load_mtp = load_mtp
         self.default_fast_verify = bool(default_fast_verify)
         self.micro_batch_max = max(1, min(8, int(micro_batch_max)))
-        self.pipeline_slots = max(2, min(4, int(pipeline_slots)))
+        self.pipeline_slots = max(2, min(8, int(pipeline_slots)))
         self.adaptive_k0_at = max(0, int(adaptive_k0_at))
         self.batch_draft_k = max(0, min(4, int(batch_draft_k)))
         self.compile_mlp = bool(compile_mlp)
@@ -574,6 +576,7 @@ class DistributedQwen4Coordinator:
         self._dyn_k2_count: int = 0
         self._dyn_k1_count: int = 0
         self._rank_peak_rss_gb: Dict[str, float] = {}
+        self._r1_ple_stats: Dict[str, Any] = {}
         self._batch_counter = 1
         self._pong_q: queue.Queue = queue.Queue()
         self._cond = threading.Condition()
@@ -645,7 +648,7 @@ class DistributedQwen4Coordinator:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.bind(("0.0.0.0", port))
-            srv.listen(4)
+            srv.listen(16)
             print(f"[rank0] Listening (r1 reverse-dial) on 0.0.0.0:{port}", flush=True)
             while True:
                 conn, addr = srv.accept()
@@ -666,7 +669,7 @@ class DistributedQwen4Coordinator:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.bind(("0.0.0.0", port))
-            srv.listen(4)
+            srv.listen(16)
             print(f"[rank0] Listening (r3 return) on 0.0.0.0:{port}", flush=True)
             while True:
                 conn, addr = srv.accept()
@@ -714,26 +717,35 @@ class DistributedQwen4Coordinator:
             print(f"[rank0] Connected -> Rank 1 ({self.rank1_host}:{self.rank1_port})", flush=True)
         return self._r1_sock
 
-    def ping_ring(self, rounds: int = 3) -> List[float]:
+    def _send_r1(
+        self,
+        msg_type: int,
+        req_id: int = 0,
+        step_id: int = 0,
+        aux: int = 0,
+        flags: int = 0,
+        payload: bytes = b"",
+    ) -> None:
         s = self._ensure_r1()
+        send_msg(s, msg_type, req_id=req_id, step_id=step_id, aux=aux, flags=flags, payload=payload)
+
+    def ping_ring(self, rounds: int = 3) -> List[float]:
         rtts = []
         for i in range(rounds):
             t0 = time.perf_counter()
-            send_msg(s, MSG_PING, req_id=0, step_id=i, payload=b"ping")
+            self._send_r1(MSG_PING, req_id=0, step_id=i, payload=b"ping")
             _rid, _sid, t1 = self._pong_q.get(timeout=15.0)
             rtts.append((t1 - t0) * 1000.0)
         return rtts
 
     def _reset_ring(self, req_id: int) -> None:
         try:
-            s = self._ensure_r1()
-            send_msg(s, MSG_RESET, req_id=req_id, step_id=0, aux=0, flags=0, payload=b"")
+            self._send_r1(MSG_RESET, req_id=req_id, step_id=0, aux=0, flags=0, payload=b"")
         except Exception:
             pass
 
     def _restore_ring_prefix(self, old_req_id: int, new_req_id: int) -> None:
-        s = self._ensure_r1()
-        send_msg(s, MSG_RESTORE_PREFIX, req_id=old_req_id, step_id=0, aux=new_req_id, flags=0, payload=b"")
+        self._send_r1(MSG_RESTORE_PREFIX, req_id=old_req_id, step_id=0, aux=new_req_id, flags=0, payload=b"")
 
     # ---------------- Tap / Stream Helpers ---------------- #
 
@@ -781,13 +793,13 @@ class DistributedQwen4Coordinator:
                     if req.stream_q is not None:
                         req.loop.call_soon_threadsafe(req.stream_q.put_nowait, ev)
                     if "reasoning" in ev:
-                        self._tap_emit({"type": "reasoning", "req_id": req.req_id, "text": ev["reasoning"]})
+                        self._tap_emit({"type": "reasoning", "req_id": req.req_id, "text": ev["reasoning"], "tokens": len(req.generated)})
                     elif "content" in ev:
-                        self._tap_emit({"type": "content", "req_id": req.req_id, "text": ev["content"]})
+                        self._tap_emit({"type": "content", "req_id": req.req_id, "text": ev["content"], "tokens": len(req.generated)})
                     elif "tool_call" in ev:
                         self._tap_emit({"type": "tool_call", "req_id": req.req_id, "tool_call": ev["tool_call"]})
             return
-        if req.stream_q is None:
+        if req.stream_q is None and not self._tap_subs:
             return
         full_text = self.tokenizer.decode(req.generated, skip_special_tokens=True)
         if full_text.endswith("\ufffd"):
@@ -795,7 +807,10 @@ class DistributedQwen4Coordinator:
         if len(full_text) > req.emitted_text_len:
             delta = full_text[req.emitted_text_len :]
             req.emitted_text_len = len(full_text)
-            req.loop.call_soon_threadsafe(req.stream_q.put_nowait, {"delta": delta})
+            if req.stream_q is not None:
+                req.loop.call_soon_threadsafe(req.stream_q.put_nowait, {"delta": delta})
+            if self._tap_subs:
+                self._tap_emit({"type": "content", "req_id": req.req_id, "text": delta, "tokens": len(req.generated)})
 
     def submit_generate(
         self,
@@ -872,6 +887,13 @@ class DistributedQwen4Coordinator:
             )
             self._submit_q.put(req)
             self._cond.notify_all()
+        if self._tap_subs:
+            self._tap_emit({
+                "type": "start",
+                "req_id": req_id,
+                "prompt_tokens": len(prompt_tokens),
+                "max_tokens": max_tokens,
+            })
         return req, fut
 
     # ---------------- Sampling, DRY & Thinking-Loop Breaker ---------------- #
@@ -1141,6 +1163,24 @@ class DistributedQwen4Coordinator:
         req.mtp_pending_hidden = mx.contiguous(raw_hidden[:, -1:, :])
         mx.eval(req.mtp_pending_hidden)
 
+    def _cpu_prompt_lookup(self, req: ActiveRequest, max_k: int = 3) -> Optional[List[int]]:
+        """O(1) idle-CPU n-gram / suffix prompt lookup (works across full 128k prompts + recent generation)."""
+        if not (req.enable_prompt_lookup and req.prompt_lookup_cooldown == 0):
+            return None
+        gen = req.generated
+        pt = req.prompt_tokens
+        tail_g = gen[-2048:] if len(gen) > 2048 else gen
+        need_p = max(0, 2048 - len(tail_g))
+        recent_hist = (pt[-need_p:] if need_p and pt else []) + tail_g
+        if req.prompt_ngram_idx is not None and len(recent_hist) >= 4:
+            key4 = (recent_hist[-4], recent_hist[-3], recent_hist[-2], recent_hist[-1])
+            pos = req.prompt_ngram_idx.get(key4)
+            if pos is not None and pos < len(pt):
+                cand = pt[pos : pos + max_k]
+                if cand:
+                    return cand
+        return prompt_lookup_draft(recent_hist, max_k=max_k)
+
     def _mtp_fold_and_draft(
         self,
         req: ActiveRequest,
@@ -1152,10 +1192,10 @@ class DistributedQwen4Coordinator:
         self._mtp_trim_to_hist(req)
         tok_arr = mx.array([accepted_next_tokens], dtype=mx.int32)
 
-        # Prompt-lookup hybrid: check BEFORE running lm_head so hits skip the 394 MiB head read completely!
+        # Prompt-lookup hybrid: check BEFORE running lm_head so hits skip the head read completely!
         if req.enable_prompt_lookup and req.prompt_lookup_cooldown == 0:
-            history = req.prompt_tokens + req.generated
-            lookup = prompt_lookup_draft(history, max_k=max(3, min(req.draft_k, 6)))
+            max_lk = max(3, min(req.draft_k, 6))
+            lookup = self._cpu_prompt_lookup(req, max_k=max_lk)
             if lookup is not None:
                 _l, _hc, ml_ms, mh_ms = self.model.mtp_forward(
                     accepted_hidden, tok_arr, req.mtp_cache, return_hidden=True, return_timing=True, skip_head=True
@@ -1309,8 +1349,9 @@ class DistributedQwen4Coordinator:
         req.prev_verify_len = 0
         req.prev_keep_len = 0
 
+        use_fast_b1 = (not self.model.has_prelude) and is_verify and req.fast_verify and 2 <= len(token_ids) <= 8
         if is_verify and len(token_ids) > 1:
-            req.pending_tx0 = self.model.begin_speculative(req.cache0, len(token_ids))
+            req.pending_tx0 = self.model.begin_speculative(req.cache0, len(token_ids), batched=use_fast_b1)
         else:
             req.pending_tx0 = None
 
@@ -1349,8 +1390,7 @@ class DistributedQwen4Coordinator:
             | (FLAG_FAST_VERIFY if req.fast_verify else 0)
         )
         t_send = time.perf_counter()
-        s = self._ensure_r1()
-        send_msg(s, MSG_STEP, req_id=req.req_id, step_id=step_id, aux=aux, flags=flags, payload=payload)
+        self._send_r1(MSG_STEP, req_id=req.req_id, step_id=step_id, aux=aux, flags=flags, payload=payload)
         return InFlightStep(
             req=req,
             step_id=step_id,
@@ -1390,8 +1430,7 @@ class DistributedQwen4Coordinator:
             items.append((req.req_id, sid, aux))
             tok_rows.append(token_ids)
             steps.append(InFlightStep(req=req, step_id=sid, kind="decode", tokens=token_ids, t_send=t_send))
-        tok_arr = mx.array(tok_rows, dtype=mx.int32)
-        payload = pack_batch_payload(items, pack_tensors({"tokens": tok_arr}, quant_keys=set()))
+        payload = pack_tokens_batch_np(items, tok_rows)
         flags = (
             (FLAG_VERIFY if is_verify else 0)
             | (wire_flag_for_mode(self.wire_mode) if wire_int8 else 0)
@@ -1400,8 +1439,7 @@ class DistributedQwen4Coordinator:
         t_send = time.perf_counter()
         for st in steps:
             st.t_send = t_send
-        s = self._ensure_r1()
-        send_msg(s, MSG_STEP_BATCH, req_id=0, step_id=batch_id, aux=len(steps), flags=flags, payload=payload)
+        self._send_r1(MSG_STEP_BATCH, req_id=0, step_id=batch_id, aux=len(steps), flags=flags, payload=payload)
         return InFlightBatchStep(batch_id=batch_id, steps=steps, t_send=t_send, is_verify=is_verify)
 
     def _engine_loop(self) -> None:
@@ -1409,6 +1447,7 @@ class DistributedQwen4Coordinator:
         active_reqs: Dict[int, ActiveRequest] = {}
         in_flight: List[InFlightStep] = []
         in_flight_batches: List[InFlightBatchStep] = []
+        pending_stream_emits: List[ActiveRequest] = []
         last_ring_activity: float = time.perf_counter()
 
         while True:
@@ -1539,6 +1578,8 @@ class DistributedQwen4Coordinator:
                 end = min(req.prefill_pos + req.prefill_chunk, len(req.prompt_tokens))
                 chunk_ids = req.prompt_tokens[req.prefill_pos : end]
                 req.prefill_pos = end
+                if self._tap_subs and len(req.prompt_tokens) >= 256:
+                    self._tap_emit({"type": "prefill", "req_id": req.req_id, "done": req.prefill_pos, "total": len(req.prompt_tokens)})
                 is_final = end == len(req.prompt_tokens)
                 step = self._send_step(
                     req,
@@ -1640,6 +1681,11 @@ class DistributedQwen4Coordinator:
             if was_ring_empty and dispatched_any:
                 last_ring_activity = time.perf_counter()
 
+            if pending_stream_emits:
+                for s_req in pending_stream_emits:
+                    self._emit_stream_delta(s_req)
+                pending_stream_emits.clear()
+
             # Check inbox for completed ring steps (enforce strict per-request FIFO order)
             ready_item = None
             ready_batch = None
@@ -1673,7 +1719,9 @@ class DistributedQwen4Coordinator:
                 for st in bstep.steps:
                     st.req.busy = False
                 try:
-                    self._handle_completed_batch(bstep, r3_p)
+                    deferred = self._handle_completed_batch(bstep, r3_p, t_r3=_t_r3)
+                    if deferred:
+                        pending_stream_emits.extend(deferred)
                 except Exception as exc:
                     import traceback
                     traceback.print_exc()
@@ -1780,7 +1828,12 @@ class DistributedQwen4Coordinator:
             req.top2_margins.append(round(margin, 6))
         return int(target)
 
-    def _handle_completed_batch(self, bstep: InFlightBatchStep, r3_payload: Any) -> None:
+    def _handle_completed_batch(
+        self, bstep: InFlightBatchStep, r3_payload: Any, t_r3: float = 0.0
+    ) -> List[ActiveRequest]:
+        deferred_emits: List[ActiveRequest] = []
+        t_enter = time.perf_counter()
+        r0_q_ms = max(0.0, (t_enter - t_r3) * 1000.0) if t_r3 > 0.0 else 0.0
         if isinstance(r3_payload, tuple):
             _items, np_tensors, meta = r3_payload
             tensors = materialize_tensors_mx(np_tensors)
@@ -1846,6 +1899,12 @@ class DistributedQwen4Coordinator:
             v = meta.get(f"{rk}_peak_rss_gb")
             if v is not None:
                 self._rank_peak_rss_gb[rk] = round(max(self._rank_peak_rss_gb.get(rk, 0.0), float(v)), 3)
+        if "ple_hits" in meta:
+            self._r1_ple_stats = {
+                "hits": int(meta["ple_hits"]),
+                "misses": int(meta["ple_misses"]),
+                "hit_rate": round(float(meta.get("ple_hit_rate", 0.0)), 4),
+            }
         gpu_sum = r0_coda_ms + r1_ms + r2_ms + r3_ms
         base_st = {
             "total_ms": total_ms,
@@ -1856,13 +1915,26 @@ class DistributedQwen4Coordinator:
             "r1_gpu_ms": r1_ms,
             "r2_gpu_ms": r2_ms,
             "r3_gpu_ms": r3_ms,
+            "r0_q_ms": r0_q_ms,
             "r1_q_ms": meta.get("r1_q_ms", 0.0),
             "r2_q_ms": meta.get("r2_q_ms", 0.0),
             "r3_q_ms": meta.get("r3_q_ms", 0.0),
             "ple_ms": meta.get("ple_ms", 0.0),
             "gpu_sum_ms": gpu_sum,
             "net_ms": max(0.0, total_ms - gpu_sum),
+            "wire_ms": max(0.0, total_ms - gpu_sum - r0_q_ms - meta.get("r1_q_ms", 0.0) - meta.get("r2_q_ms", 0.0) - meta.get("r3_q_ms", 0.0)),
         }
+        self._r0_q_sum = getattr(self, "_r0_q_sum", 0.0) + r0_q_ms
+        self._wire_sum = getattr(self, "_wire_sum", 0.0) + base_st["wire_ms"]
+        self._batch_cnt = getattr(self, "_batch_cnt", 0) + 1
+        if self._batch_cnt % 100 == 0:
+            print(
+                f"[rank0] batch#{self._batch_cnt}: r0_q={self._r0_q_sum/100:.1f}ms "
+                f"pure_wire={self._wire_sum/100:.1f}ms total_net={base_st['net_ms']:.1f}ms",
+                flush=True,
+            )
+            self._r0_q_sum = 0.0
+            self._wire_sum = 0.0
 
         batch_mtp_ready: List[Tuple[ActiveRequest, int, mx.array, List[int]]] = []
         for b, step in enumerate(bstep.steps):
@@ -1881,7 +1953,10 @@ class DistributedQwen4Coordinator:
                 nxt = self._record_step_logprob(req, logits_b[b, -1, :], raw_nxt)
                 req.generated.append(nxt)
                 req.token_emit_ts.append(time.perf_counter())
-                self._emit_stream_delta(req)
+                if not req.parse_channels and (req.stream_q is not None or self._tap_subs):
+                    deferred_emits.append(req)
+                else:
+                    self._emit_stream_delta(req)
                 if req.stream_parser is not None and req.stream_parser._channel == "thinking":
                     req.thinking_tokens += 1
                 force_done = req.force_tokens is not None and len(req.generated) >= len(req.force_tokens)
@@ -1928,7 +2003,10 @@ class DistributedQwen4Coordinator:
                         req.hit_eos = True
                     stopped = True
                     break
-            self._emit_stream_delta(req)
+            if not (req.parse_channels and req.thinking_budget > 0) and (req.stream_q is not None or self._tap_subs):
+                deferred_emits.append(req)
+            else:
+                self._emit_stream_delta(req)
             if req.stream_parser is not None and req.stream_parser._channel == "thinking":
                 req.thinking_tokens += added
             if stopped:
@@ -1982,6 +2060,7 @@ class DistributedQwen4Coordinator:
             else:
                 for req, bonus_tok, acc_h, acc_toks in batch_mtp_ready:
                     self._maybe_schedule_intervention_or_continue(req, bonus_tok, acc_h, acc_toks)
+        return deferred_emits
 
     def _mtp_fold_and_draft_batch(
         self,
@@ -1997,14 +2076,49 @@ class DistributedQwen4Coordinator:
 
         mcs = [req.mtp_cache for req, _, _, _ in items]
         lens = [len(acc_toks) for _, _, _, acc_toks in items]
+        max_len = max(lens)
+
+        # Idle-CPU Batched Prompt Lookup: if ALL requests in the batch hit our O(1) n-gram/suffix index,
+        # fold MTP with skip_head=True (skips draft_lm_head completely -> -5.5ms on R0!) and draft up to 3 tokens free!
+        batch_lks = [self._cpu_prompt_lookup(req, max_k=3) for req, _, _, _ in items]
+        all_lookup_hit = all(lk is not None for lk in batch_lks)
+        if not all_lookup_hit:
+            for req, _, _, _ in items:
+                if req.prompt_lookup_cooldown > 0:
+                    req.prompt_lookup_cooldown -= 1
+
         if len(set(lens)) == 1:
             # Fast path (75%+ of K=1 batches!): all requests accepted the same count -> ONE single fused L-token MTP pass!
             h_b = mx.concatenate([acc_h for _, _, acc_h, _ in items], axis=0)
             t_b = mx.array([acc_toks for _, _, _, acc_toks in items], dtype=mx.int32)
-            logits_b, selected_b = self.model.forward_mtp_batch(h_b, t_b, mcs, skip_head=False)
+            logits_b, selected_b = self.model.forward_mtp_batch(h_b, t_b, mcs, skip_head=all_lookup_hit)
             selected_b = selected_b[:, -1:, :]
             for req, _, _, acc_toks in items:
                 req.mtp_hist_offset += len(acc_toks)
+        elif max_len <= 4:
+            # Single-pass causal-padded MTP for mixed acceptance lengths (100% bit-exact: QSA is causal,
+            # so position `l - 1` never attends to right-padded tokens, then we O(1)-trim padded KV slots!).
+            h_rows = []
+            t_rows = []
+            for _req, _bt, acc_h, acc_toks in items:
+                pad_n = max_len - len(acc_toks)
+                if pad_n > 0:
+                    h_rows.append(mx.concatenate([acc_h, mx.repeat(acc_h[:, -1:, :], pad_n, axis=1)], axis=1))
+                    t_rows.append(acc_toks + [acc_toks[-1]] * pad_n)
+                else:
+                    h_rows.append(acc_h)
+                    t_rows.append(acc_toks)
+            h_b = mx.concatenate(h_rows, axis=0)
+            t_b = mx.array(t_rows, dtype=mx.int32)
+            logits_b, selected_b = self.model.forward_mtp_batch(
+                h_b, t_b, mcs, skip_head=all_lookup_hit, last_indices=[l - 1 for l in lens]
+            )
+            for (req, _, _, acc_toks), l in zip(items, lens):
+                pad_n = max_len - l
+                if pad_n > 0:
+                    for c in req.mtp_cache:
+                        c.trim(pad_n)
+                req.mtp_hist_offset += l
         else:
             # Mixed acceptance lengths: fold accepted prefix tokens first, then ONE batched L=1 MTP pass!
             pref_groups: Dict[int, List[Tuple[ActiveRequest, mx.array, List[int]]]] = {}
@@ -2027,9 +2141,21 @@ class DistributedQwen4Coordinator:
 
             h_b = mx.concatenate([acc_h[:, -1:, :] for _, _, acc_h, _ in items], axis=0)
             t_b = mx.array([[bt] for _, bt, _, _ in items], dtype=mx.int32)
-            logits_b, selected_b = self.model.forward_mtp_batch(h_b, t_b, mcs, skip_head=False)
+            logits_b, selected_b = self.model.forward_mtp_batch(h_b, t_b, mcs, skip_head=all_lookup_hit)
             for req, _, _, _ in items:
                 req.mtp_hist_offset += 1
+
+        if all_lookup_hit:
+            mx.eval(selected_b)
+            k_lk = min(3, min(len(lk) for lk in batch_lks if lk is not None))
+            dt_ms = (time.perf_counter() - td0) * 1000.0
+            for b, (req, bt, _, _) in enumerate(items):
+                req.mtp_draft_ms_total += dt_ms
+                req.prompt_lookup_hits += 1
+                req.last_draft_from_lookup = True
+                req.pending_anchor = bt
+                req.pending_drafts = batch_lks[b][:k_lk]  # type: ignore[index]
+            return
 
         tok_steps: List[mx.array] = []
         if k == 1 and self.dynamic_k_tau > 0.0:
@@ -2085,15 +2211,22 @@ class DistributedQwen4Coordinator:
             h_mode = "all"
         fuse_greedy = (h_mode != "none") and self._is_pure_greedy(req) and not req.collect_logprobs
         fuse_prefill_mtp = (h_mode == "none") and req.use_mtp and bool(req.mtp_cache)
-        logits, raw_hidden, coda_layers_ms, lm_head_ms = self.model.forward_coda(
-            h_in,
-            req.cache0,
-            target_verify=(is_verify and not req.fast_verify),
-            speculative=is_verify,
-            return_timing=False,
-            head_mode=h_mode,
-            eval_output=(not fuse_greedy and not fuse_prefill_mtp),
-        )
+        use_fast_b1 = (not self.model.has_prelude) and is_verify and req.fast_verify and 2 <= len(step.tokens) <= 8
+        if use_fast_b1 and h_mode == "all":
+            logits, raw_hidden = self.model.forward_coda_batch(
+                h_in, [req.cache0], speculative=True, eval_output=(not fuse_greedy)
+            )
+            coda_layers_ms, lm_head_ms = 0.0, 0.0
+        else:
+            logits, raw_hidden, coda_layers_ms, lm_head_ms = self.model.forward_coda(
+                h_in,
+                req.cache0,
+                target_verify=(is_verify and not req.fast_verify),
+                speculative=is_verify,
+                return_timing=False,
+                head_mode=h_mode,
+                eval_output=(not fuse_greedy and not fuse_prefill_mtp),
+            )
         fused_preds: Optional[List[int]] = None
         if fuse_greedy and logits is not None:
             preds_arr = mx.argmax(logits[0], axis=-1)
@@ -2139,6 +2272,13 @@ class DistributedQwen4Coordinator:
 
             req.prefill_done = True
             req.t_prefill_end = time.perf_counter()
+            if req.enable_prompt_lookup and len(req.prompt_tokens) >= 64 and req.prompt_ngram_idx is None:
+                pt = req.prompt_tokens
+                n_pt = len(pt)
+                idx4: Dict[Tuple[int, int, int, int], int] = {}
+                for ii in range(n_pt - 4):
+                    idx4[(pt[ii], pt[ii + 1], pt[ii + 2], pt[ii + 3])] = ii + 4
+                req.prompt_ngram_idx = idx4
             if step.save_prefix:
                 req.snap0 = self.model.snapshot_prefix(req.cache0)
                 req.mtp_snap_offset = req.mtp_hist_offset
@@ -2462,6 +2602,7 @@ class DistributedQwen4Coordinator:
                     self._tap_emit({"type": "content", "req_id": req.req_id, "text": ev["content"]})
                 elif "tool_call" in ev:
                     self._tap_emit({"type": "tool_call", "req_id": req.req_id, "tool_call": ev["tool_call"]})
+        if self._tap_subs:
             self._tap_emit({
                 "type": "done",
                 "req_id": req.req_id,
@@ -2593,7 +2734,7 @@ def create_app(coord: DistributedQwen4Coordinator) -> FastAPI:
             "draft_lm_head_bits": coord.draft_lm_head_bits,
             "kv_bits": coord.kv_bits,
             "ple_mode": coord.model.ple_mode_label if coord.model is not None else "unknown",
-            "ple_cache_stats": coord.model.ple_cache_stats() if coord.model is not None else {},
+            "ple_cache_stats": (coord.model.ple_cache_stats() if (coord.model is not None and coord.model.has_ple) else dict(coord._r1_ple_stats)),
             "max_concurrency": coord.max_concurrency,
             "max_ring_inflight": coord.max_ring_inflight,
             "max_active_tokens": coord.max_active_tokens,
@@ -2657,7 +2798,7 @@ def create_app(coord: DistributedQwen4Coordinator) -> FastAPI:
             coord.wire_mode = "wht5" if bool(req.wire_wht5) else "int8"
         if req.wire_mode is not None:
             wm = str(req.wire_mode).strip().lower()
-            if wm in ("int8", "wht5", "wht6", "wht8", "rht2048_5"):
+            if wm in ("bf16", "int8", "wht5", "wht56", "wht566", "wht558", "wht668", "wht66_i6", "wht665", "wht655", "wht565", "w32_655", "w32_554a", "w32_654a", "w32_444a", "w32_555", "wf_665", "wf_6_65", "wf_555", "wht6", "wht8", "rht2048_5"):
                 coord.wire_mode = wm
         if req.dynamic_k_tau is not None:
             coord.dynamic_k_tau = max(0.0, min(1.0, float(req.dynamic_k_tau)))
@@ -2942,9 +3083,9 @@ def main() -> None:
     p.add_argument("--no-mtp", action="store_true")
     p.add_argument("--micro-batch-max", type=int, default=4)
     p.add_argument("--pipeline-slots", type=int, default=4)
-    p.add_argument("--adaptive-k0-at", type=int, default=2)
+    p.add_argument("--adaptive-k0-at", type=int, default=5)
     p.add_argument("--batch-draft-k", type=int, default=1)
-    p.add_argument("--wire-mode", type=str, default="wht5", choices=["int8", "wht5", "wht6", "wht8", "rht2048_5"])
+    p.add_argument("--wire-mode", type=str, default="wht665", choices=["bf16", "int8", "wht5", "wht56", "wht566", "wht558", "wht668", "wht66_i6", "wht665", "wht655", "wht565", "w32_655", "w32_554a", "w32_654a", "w32_444a", "w32_555", "wf_665", "wf_6_65", "wf_555", "wht6", "wht8", "rht2048_5"])
     p.add_argument("--compile-mlp", action="store_true")
     p.add_argument("--moe-top-k", type=int, default=0)
     p.add_argument("--moe-top-k-mid", type=int, default=0)

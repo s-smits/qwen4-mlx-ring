@@ -15,20 +15,20 @@ MLX_VLM_REF="v0.8.1"
 OMLX_REPO="https://github.com/jundot/omlx.git"
 OMLX_COMMIT="4586239"
 
-echo "=== 1/4 Creating venv ($VENV_DIR) using $PYTHON_BIN ==="
+echo "=== 1/5 Creating venv ($VENV_DIR) using $PYTHON_BIN ==="
 if [ ! -d "$VENV_DIR" ]; then
   "$PYTHON_BIN" -m venv "$VENV_DIR"
 fi
 "$VENV_DIR/bin/python" -m pip install --upgrade pip wheel >/dev/null
 "$VENV_DIR/bin/python" -m pip install -r "$REPO_ROOT/requirements.txt"
 
-echo "=== 2/4 Fetching pinned mlx-vlm ($MLX_VLM_REF) ==="
+echo "=== 2/5 Fetching pinned mlx-vlm ($MLX_VLM_REF) ==="
 git clone --depth 1 --branch "$MLX_VLM_REF" "$MLX_VLM_REPO" "$TMP_DIR/mlx-vlm"
 mkdir -p "$VENDOR_DIR"
 rm -rf "$VENDOR_DIR/mlx_vlm"
 cp -R "$TMP_DIR/mlx-vlm/mlx_vlm" "$VENDOR_DIR/mlx_vlm"
 
-echo "=== 3/4 Overlaying verbatim oMLX qwen4_exp kernels ($OMLX_COMMIT) ==="
+echo "=== 3/5 Overlaying verbatim oMLX qwen4_exp kernels ($OMLX_COMMIT) ==="
 git clone --depth 1 --filter=blob:none --sparse "$OMLX_REPO" "$TMP_DIR/omlx"
 git -C "$TMP_DIR/omlx" sparse-checkout set src/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp
 if ! git -C "$TMP_DIR/omlx" checkout "$OMLX_COMMIT" 2>/dev/null; then
@@ -39,11 +39,17 @@ rm -rf "$VENDOR_DIR/mlx_vlm/models/qwen4_exp"
 cp -R "$TMP_DIR/omlx/src/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp" \
       "$VENDOR_DIR/mlx_vlm/models/qwen4_exp"
 
-echo "=== 4/4 Verifying MLX Metal + runtime imports ==="
+echo "=== 4/5 Building native ARM64 NEON + GCD fast_wire codec (src/libfast_wire.dylib) ==="
+clang -O3 -mcpu=apple-m1 -shared -fPIC \
+  -o "$REPO_ROOT/src/libfast_wire.dylib" \
+  "$REPO_ROOT/src/fast_wire.c" -lm
+codesign -s - --force "$REPO_ROOT/src/libfast_wire.dylib"
+
+echo "=== 5/5 Verifying MLX Metal + runtime imports ==="
 PYTHONPATH="$VENDOR_DIR:$REPO_ROOT/src" "$VENV_DIR/bin/python" -c '
 import mlx.core as mx
-import protocol, gathered_qkv, stage_model
+import protocol, gathered_qkv, stage_model, zinc_kernels
 from mlx_vlm.models.qwen4_exp import qsa_fast, hc_fused
-print("OK: mlx", mx.__version__, "| device:", mx.default_device())
+print("OK: mlx", mx.__version__, "| device:", mx.default_device(), "| fast_wire:", protocol._FAST_WIRE_LIB is not None)
 '
 echo "Node setup complete."

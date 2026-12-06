@@ -7,13 +7,24 @@ With group-64 symmetric int8 wire quantization: ~8.25 KiB per token per hop.
 """
 from __future__ import annotations
 
+import ctypes
+import os
 import socket
 import struct
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import mlx.core as mx
 import numpy as np
+
+_FAST_WIRE_LIB: Any = None
+try:
+    _fw_path = Path(__file__).resolve().parent / "libfast_wire.dylib"
+    if _fw_path.is_file():
+        _FAST_WIRE_LIB = ctypes.CDLL(str(_fw_path))
+except Exception:
+    _FAST_WIRE_LIB = None
 
 # Wire message types
 MSG_STEP = 1            # Forward pass (prefill, decode, verify, or inject)
@@ -43,14 +54,72 @@ DTYPE_INT8G64_BF16 = 4      # group-64 symmetric int8 + fp16 scale -> bf16 (~1.0
 DTYPE_WHT5G64_BF16 = 5      # WHT-64 + packed symmetric int5 [-15..15] + fp16 scale -> bf16 (~0.66 B/elem)
 DTYPE_WHT6G64_BF16 = 6      # WHT-64 + packed symmetric int6 [-31..31] + fp16 scale -> bf16 (~0.78 B/elem)
 DTYPE_WHT8G64_BF16 = 7      # WHT-64 + symmetric int8 [-127..127] + fp16 scale -> bf16 (~1.03 B/elem)
+DTYPE_INT6G64_BF16 = 8      # Un-rotated group-64 packed symmetric int6 [-31..31] + fp16 scale -> bf16 (~0.78 B/elem)
 DTYPE_RHT2048_5G128_BF16 = 9 # RHT-2048 + packed int5 g128 -> bf16 (~0.64 B/elem)
+DTYPE_WHT32_5G32_BF16 = 10  # In-register NEON WHT-32 + packed int5 g32 + fp16 scale (~0.69 B/elem, 22.0 KB/hop)
+DTYPE_WHT32_4AG32_BF16 = 11 # In-register NEON WHT-32 + affine uint4 g32 + fp16 (scale,min) (~0.625 B/elem, 20.0 KB/hop)
+DTYPE_WF_G64_BF16 = 12      # Dynamic water-filled 4-stream mHC WHT-64 g64 (4B stream-bits hdr + q + s16)
 
 _WHT64_MX: Any = None
 _WHT32_MX: Any = None
+_WHT64_NP: Any = None
 _RHT_SIGNS_MX: Dict[int, mx.array] = {}
 
 
+def _get_wht64_np() -> np.ndarray:
+    global _WHT64_NP
+    if _WHT64_NP is None:
+        h = np.array([[1.0]], dtype=np.float32)
+        for _ in range(6):  # 2^6 = 64
+            h = np.block([[h, h], [h, -h]])
+        _WHT64_NP = np.ascontiguousarray(h * (1.0 / 8.0), dtype=np.float32)
+    return _WHT64_NP
+
+
+def _f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
+    """Round-to-nearest-even float32 -> bfloat16 stored as uint16 (matches Metal/MLX)."""
+    u32 = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    return ((u32 + bias) >> np.uint32(16)).astype(np.uint16)
+
+
+def _bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
+    return (np.asarray(u16, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+
 def wire_mode_from_flags(flags: int, rank: int) -> str:
+    if (flags & FLAG_WIRE_RHT2048_5) and (flags & FLAG_WIRE_WHT5) and (flags & FLAG_WIRE_WHT8):
+        return "wf6554" if rank == 3 else "wf6654"
+    if (flags & FLAG_WIRE_RHT2048_5) and (flags & FLAG_WIRE_WHT6) and (flags & FLAG_WIRE_WHT8):
+        return "wht6" if rank == 1 else ("wf6654" if rank == 2 else "wf6554")
+    if (flags & FLAG_WIRE_RHT2048_5) and (flags & FLAG_WIRE_WHT5) and (flags & FLAG_WIRE_INT8):
+        return "wf6554"
+    if (flags & FLAG_WIRE_RHT2048_5) and (flags & FLAG_WIRE_WHT5) and (flags & FLAG_WIRE_WHT6):
+        return "wht6" if rank == 1 else "wht32_5"
+    if (flags & FLAG_WIRE_RHT2048_5) and (flags & FLAG_WIRE_WHT5):
+        return "wht32_4a" if rank == 3 else "wht32_5"
+    if (flags & FLAG_WIRE_RHT2048_5) and (flags & FLAG_WIRE_WHT6):
+        return "wht6" if rank == 1 else ("wht32_5" if rank == 2 else "wht32_4a")
+    if (flags & FLAG_WIRE_RHT2048_5) and (flags & FLAG_WIRE_WHT8):
+        return "wht32_4a"
+    if (flags & FLAG_WIRE_RHT2048_5) and (flags & FLAG_WIRE_INT8):
+        return "wht32_5"
+    if (flags & FLAG_WIRE_WHT5) and (flags & FLAG_WIRE_WHT6) and (flags & FLAG_WIRE_WHT8):
+        return "wht6" if rank == 1 else "wht5"
+    if (flags & FLAG_WIRE_WHT5) and (flags & FLAG_WIRE_WHT6) and (flags & FLAG_WIRE_INT8):
+        return "wht6" if rank == 2 else "wht5"
+    if (flags & FLAG_WIRE_WHT5) and (flags & FLAG_WIRE_WHT8):
+        return "wht5" if rank == 3 else "wht6"
+    if (flags & FLAG_WIRE_WHT8) and (flags & FLAG_WIRE_INT8):
+        return "int6" if rank == 3 else "wht6"
+    if (flags & FLAG_WIRE_WHT5) and (flags & FLAG_WIRE_INT8):
+        return "int8" if rank == 3 else "wht5"
+    if (flags & FLAG_WIRE_WHT6) and (flags & FLAG_WIRE_INT8):
+        return "int8" if rank == 3 else "wht6"
+    if (flags & FLAG_WIRE_WHT5) and (flags & FLAG_WIRE_WHT6):
+        return "wht6" if rank == 3 else "wht5"
+    if (flags & FLAG_WIRE_WHT6) and (flags & FLAG_WIRE_WHT8):
+        return "wht5" if rank == 1 else "wht6"
     if flags & FLAG_WIRE_RHT2048_5:
         return "rht2048_5"
     if flags & FLAG_WIRE_WHT8:
@@ -65,6 +134,38 @@ def wire_mode_from_flags(flags: int, rank: int) -> str:
 
 
 def wire_flag_for_mode(mode: str) -> int:
+    if mode == "wf_665":
+        return FLAG_WIRE_RHT2048_5 | FLAG_WIRE_WHT5 | FLAG_WIRE_WHT8
+    if mode == "wf_6_65":
+        return FLAG_WIRE_RHT2048_5 | FLAG_WIRE_WHT6 | FLAG_WIRE_WHT8
+    if mode == "wf_555":
+        return FLAG_WIRE_RHT2048_5 | FLAG_WIRE_WHT5 | FLAG_WIRE_INT8
+    if mode == "w32_655":
+        return FLAG_WIRE_RHT2048_5 | FLAG_WIRE_WHT5 | FLAG_WIRE_WHT6
+    if mode == "w32_554a":
+        return FLAG_WIRE_RHT2048_5 | FLAG_WIRE_WHT5
+    if mode == "w32_654a":
+        return FLAG_WIRE_RHT2048_5 | FLAG_WIRE_WHT6
+    if mode == "w32_444a":
+        return FLAG_WIRE_RHT2048_5 | FLAG_WIRE_WHT8
+    if mode == "w32_555":
+        return FLAG_WIRE_RHT2048_5 | FLAG_WIRE_INT8
+    if mode == "wht655":
+        return FLAG_WIRE_WHT5 | FLAG_WIRE_WHT6 | FLAG_WIRE_WHT8
+    if mode == "wht565":
+        return FLAG_WIRE_WHT5 | FLAG_WIRE_WHT6 | FLAG_WIRE_INT8
+    if mode == "wht665":
+        return FLAG_WIRE_WHT5 | FLAG_WIRE_WHT8
+    if mode == "wht66_i6":
+        return FLAG_WIRE_WHT8 | FLAG_WIRE_INT8
+    if mode == "wht558":
+        return FLAG_WIRE_WHT5 | FLAG_WIRE_INT8
+    if mode == "wht668":
+        return FLAG_WIRE_WHT6 | FLAG_WIRE_INT8
+    if mode == "wht56":
+        return FLAG_WIRE_WHT5 | FLAG_WIRE_WHT6
+    if mode == "wht566":
+        return FLAG_WIRE_WHT6 | FLAG_WIRE_WHT8
     if mode == "wht5":
         return FLAG_WIRE_WHT5
     if mode == "wht6":
@@ -182,16 +283,29 @@ def decode_commit_aux(aux: int) -> Tuple[int, int]:
 
 def tune_socket(sock: socket.socket) -> None:
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    # Request WMM Voice/EF Wi-Fi priority (DSCP EF = 0xB8): 2.2x lower 33KB hop RTT vs 0x88 VI on 2.4 GHz AP.
+    # WMM Voice/EF Wi-Fi priority (DSCP EF = 0xB8, svc=4): wins live GPU-interleaved 4-Air ring by -42ms/round vs RD.
+    qos = os.environ.get("QWEN4_TCP_QOS", "vo").lower()
+    tos_val, svc_val = {
+        "vo": (0xB8, 4),  # NET_SERVICE_TYPE_VO (WMM AC_VO: lowest Wi-Fi channel arbitration latency)
+        "rd": (0x60, 6),  # NET_SERVICE_TYPE_RD
+        "vi": (0x88, 3),  # NET_SERVICE_TYPE_VI
+        "be": (0x00, 0),  # NET_SERVICE_TYPE_BE
+    }.get(qos, (0xB8, 4))
     try:
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, tos_val)
     except OSError:
         pass
     try:
-        sock.setsockopt(socket.SOL_SOCKET, 0x1116, 4)  # macOS SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VO
+        sock.setsockopt(socket.SOL_SOCKET, 0x1116, svc_val)  # macOS SO_NET_SERVICE_TYPE
     except OSError:
         pass
-    for sz in (2 * 1024 * 1024, 262144):
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, 0x1022, 1)  # macOS SO_NOSIGPIPE
+    except OSError:
+        pass
+    buf_kb = int(os.environ.get("QWEN4_TCP_BUF_KB", "2048") or "2048")
+    sizes = (buf_kb * 1024, 262144) if buf_kb > 0 else (2 * 1024 * 1024, 262144)
+    for sz in sizes:
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sz)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, sz)
@@ -200,7 +314,7 @@ def tune_socket(sock: socket.socket) -> None:
             pass
 
 
-def recv_exact(sock: socket.socket, n: int) -> bytes:
+def recv_exact(sock: socket.socket, n: int) -> bytearray:
     buf = bytearray(n)
     view = memoryview(buf)
     got = 0
@@ -209,7 +323,7 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
         if r == 0:
             raise ConnectionError("Peer closed socket")
         got += r
-    return bytes(buf)
+    return buf
 
 
 def _prepare_encode(arr: mx.array, mode: str) -> Tuple[int, Tuple[int, ...], List[mx.array]]:
@@ -247,6 +361,14 @@ def _prepare_encode(arr: mx.array, mode: str) -> Tuple[int, Tuple[int, ...], Lis
         q = (mx.clip(mx.round(x / scale), -15.0, 15.0) + 15.0).astype(mx.uint8).reshape(shape)
         scale16 = scale.squeeze(-1).astype(mx.float16)
         return DTYPE_WHT5G64_BF16, shape, [q, scale16]
+    if mode == "int6" and arr.ndim >= 2 and shape[-1] % 64 == 0 and arr.dtype in (mx.bfloat16, mx.float32, mx.float16):
+        g_shape = (*shape[:-1], shape[-1] // 64, 64)
+        x = arr.astype(mx.float32).reshape(g_shape)
+        amax = mx.max(mx.abs(x), axis=-1, keepdims=True)
+        scale = mx.maximum(amax / 31.0, 1e-8)
+        q = (mx.clip(mx.round(x / scale), -31.0, 31.0) + 31.0).astype(mx.uint8).reshape(shape)
+        scale16 = scale.squeeze(-1).astype(mx.float16)
+        return DTYPE_INT6G64_BF16, shape, [q, scale16]
     if mode == "int8" and arr.ndim >= 2 and shape[-1] % 64 == 0 and arr.dtype in (mx.bfloat16, mx.float32, mx.float16):
         g_shape = (*shape[:-1], shape[-1] // 64, 64)
         x = arr.astype(mx.float32).reshape(g_shape)
@@ -266,7 +388,7 @@ def _prepare_encode(arr: mx.array, mode: str) -> Tuple[int, Tuple[int, ...], Lis
 
 def _serialize_prepared(code: int, shape: Tuple[int, ...], arrays: List[mx.array]) -> bytes:
     meta = struct.pack("!BB" + "I" * len(shape), code, len(shape), *shape)
-    if code == DTYPE_WHT6G64_BF16:
+    if code in (DTYPE_WHT6G64_BF16, DTYPE_INT6G64_BF16):
         q_bytes = _pack_u6(np.ascontiguousarray(np.array(arrays[0], copy=False)))
         s_bytes = np.ascontiguousarray(np.array(arrays[1], copy=False)).tobytes()
         return meta + struct.pack("!II", len(q_bytes), len(s_bytes)) + q_bytes + s_bytes
@@ -292,23 +414,64 @@ def decode_tensor_np(buf: memoryview, offset: int) -> Tuple[Tuple[int, Tuple[int
     if code == DTYPE_WHT6G64_BF16:
         q_len, s_len = struct.unpack_from("!II", buf, offset)
         offset += 8
-        g_shape = (*shape[:-1], shape[-1] // 64, 64)
-        s_shape = (*shape[:-1], shape[-1] // 64, 1)
         n_elems = 1
         for d in shape:
             n_elems *= d
+        if _FAST_WIRE_LIB is not None:
+            q_arr = np.frombuffer(buf[offset : offset + q_len], dtype=np.uint8)
+            offset += q_len
+            s_arr = np.frombuffer(buf[offset : offset + s_len], dtype=np.uint16)
+            offset += s_len
+            out_u16 = np.empty(shape, dtype=np.uint16)
+            _FAST_WIRE_LIB.decode_wht6_g64(
+                q_arr.ctypes.data_as(ctypes.c_void_p),
+                s_arr.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_size_t(n_elems // 64),
+                out_u16.ctypes.data_as(ctypes.c_void_p),
+            )
+            return (DTYPE_BF16, shape, out_u16), offset
+        g_shape = (*shape[:-1], shape[-1] // 64, 64)
+        s_shape = (*shape[:-1], shape[-1] // 64, 1)
         q_np = _unpack_i6(buf[offset : offset + q_len], n_elems).reshape(g_shape)
         offset += q_len
-        s_np = np.frombuffer(buf[offset : offset + s_len], dtype=np.float16).reshape(s_shape).copy()
+        s_np = np.frombuffer(buf[offset : offset + s_len], dtype=np.float16).reshape(s_shape)
         offset += s_len
-        return (code, shape, (q_np, s_np)), offset
+        y = (q_np.astype(np.float32) * s_np.astype(np.float32)) @ _get_wht64_np()
+        return (DTYPE_BF16, shape, _f32_to_bf16_u16(y).reshape(shape)), offset
 
-    if code in (DTYPE_WHT5G64_BF16, DTYPE_RHT2048_5G128_BF16):
+    if code == DTYPE_WHT5G64_BF16:
         q_len, s_len = struct.unpack_from("!II", buf, offset)
         offset += 8
-        gs = 128 if code == DTYPE_RHT2048_5G128_BF16 else 64
-        g_shape = (*shape[:-1], shape[-1] // gs, gs)
-        s_shape = (*shape[:-1], shape[-1] // gs, 1)
+        n_elems = 1
+        for d in shape:
+            n_elems *= d
+        if _FAST_WIRE_LIB is not None:
+            q_arr = np.frombuffer(buf[offset : offset + q_len], dtype=np.uint8)
+            offset += q_len
+            s_arr = np.frombuffer(buf[offset : offset + s_len], dtype=np.uint16)
+            offset += s_len
+            out_u16 = np.empty(shape, dtype=np.uint16)
+            _FAST_WIRE_LIB.decode_wht5_g64(
+                q_arr.ctypes.data_as(ctypes.c_void_p),
+                s_arr.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_size_t(n_elems // 64),
+                out_u16.ctypes.data_as(ctypes.c_void_p),
+            )
+            return (DTYPE_BF16, shape, out_u16), offset
+        g_shape = (*shape[:-1], shape[-1] // 64, 64)
+        s_shape = (*shape[:-1], shape[-1] // 64, 1)
+        q_np = _unpack_i5(buf[offset : offset + q_len], n_elems).reshape(g_shape)
+        offset += q_len
+        s_np = np.frombuffer(buf[offset : offset + s_len], dtype=np.float16).reshape(s_shape)
+        offset += s_len
+        y = (q_np.astype(np.float32) * s_np.astype(np.float32)) @ _get_wht64_np()
+        return (DTYPE_BF16, shape, _f32_to_bf16_u16(y).reshape(shape)), offset
+
+    if code == DTYPE_RHT2048_5G128_BF16:
+        q_len, s_len = struct.unpack_from("!II", buf, offset)
+        offset += 8
+        g_shape = (*shape[:-1], shape[-1] // 128, 128)
+        s_shape = (*shape[:-1], shape[-1] // 128, 1)
         n_elems = 1
         for d in shape:
             n_elems *= d
@@ -318,16 +481,146 @@ def decode_tensor_np(buf: memoryview, offset: int) -> Tuple[Tuple[int, Tuple[int
         offset += s_len
         return (code, shape, (q_np, s_np)), offset
 
-    if code in (DTYPE_INT8G64_BF16, DTYPE_WHT8G64_BF16):
+    if code == DTYPE_WF_G64_BF16:
         q_len, s_len = struct.unpack_from("!II", buf, offset)
         offset += 8
+        n_elems = 1
+        for d in shape:
+            n_elems *= d
+        q_arr = np.frombuffer(buf[offset : offset + q_len], dtype=np.uint8)
+        offset += q_len
+        s_arr = np.frombuffer(buf[offset : offset + s_len], dtype=np.uint16)
+        offset += s_len
+        out_u16 = np.empty(shape, dtype=np.uint16)
+        _FAST_WIRE_LIB.decode_wf_g64(
+            q_arr.ctypes.data_as(ctypes.c_void_p),
+            s_arr.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_size_t(n_elems // 8192),
+            out_u16.ctypes.data_as(ctypes.c_void_p),
+        )
+        return (DTYPE_BF16, shape, out_u16), offset
+
+    if code == DTYPE_WHT32_5G32_BF16:
+        q_len, s_len = struct.unpack_from("!II", buf, offset)
+        offset += 8
+        n_elems = 1
+        for d in shape:
+            n_elems *= d
+        q_arr = np.frombuffer(buf[offset : offset + q_len], dtype=np.uint8)
+        offset += q_len
+        s_arr = np.frombuffer(buf[offset : offset + s_len], dtype=np.uint16)
+        offset += s_len
+        out_u16 = np.empty(shape, dtype=np.uint16)
+        _FAST_WIRE_LIB.decode_wht32_5_g32(
+            q_arr.ctypes.data_as(ctypes.c_void_p),
+            s_arr.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_size_t(n_elems // 32),
+            out_u16.ctypes.data_as(ctypes.c_void_p),
+        )
+        return (DTYPE_BF16, shape, out_u16), offset
+
+    if code == DTYPE_WHT32_4AG32_BF16:
+        q_len, s_len = struct.unpack_from("!II", buf, offset)
+        offset += 8
+        n_elems = 1
+        for d in shape:
+            n_elems *= d
+        q_arr = np.frombuffer(buf[offset : offset + q_len], dtype=np.uint8)
+        offset += q_len
+        s_arr = np.frombuffer(buf[offset : offset + s_len], dtype=np.uint16)
+        offset += s_len
+        out_u16 = np.empty(shape, dtype=np.uint16)
+        _FAST_WIRE_LIB.decode_wht32_4a_g32(
+            q_arr.ctypes.data_as(ctypes.c_void_p),
+            s_arr.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_size_t(n_elems // 32),
+            out_u16.ctypes.data_as(ctypes.c_void_p),
+        )
+        return (DTYPE_BF16, shape, out_u16), offset
+
+    if code == DTYPE_WHT8G64_BF16:
+        q_len, s_len = struct.unpack_from("!II", buf, offset)
+        offset += 8
+        n_elems = 1
+        for d in shape:
+            n_elems *= d
+        if _FAST_WIRE_LIB is not None:
+            q_arr = np.frombuffer(buf[offset : offset + q_len], dtype=np.int8)
+            offset += q_len
+            s_arr = np.frombuffer(buf[offset : offset + s_len], dtype=np.uint16)
+            offset += s_len
+            out_u16 = np.empty(shape, dtype=np.uint16)
+            _FAST_WIRE_LIB.decode_wht8_g64(
+                q_arr.ctypes.data_as(ctypes.c_void_p),
+                s_arr.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_size_t(n_elems // 64),
+                out_u16.ctypes.data_as(ctypes.c_void_p),
+            )
+            return (DTYPE_BF16, shape, out_u16), offset
         g_shape = (*shape[:-1], shape[-1] // 64, 64)
         s_shape = (*shape[:-1], shape[-1] // 64, 1)
-        q_np = np.frombuffer(buf[offset : offset + q_len], dtype=np.int8).reshape(g_shape).copy()
+        q_np = np.frombuffer(buf[offset : offset + q_len], dtype=np.int8).reshape(g_shape)
         offset += q_len
-        s_np = np.frombuffer(buf[offset : offset + s_len], dtype=np.float16).reshape(s_shape).copy()
+        s_np = np.frombuffer(buf[offset : offset + s_len], dtype=np.float16).reshape(s_shape)
         offset += s_len
-        return (code, shape, (q_np, s_np)), offset
+        y = (q_np.astype(np.float32) * s_np.astype(np.float32)) @ _get_wht64_np()
+        return (DTYPE_BF16, shape, _f32_to_bf16_u16(y).reshape(shape)), offset
+
+    if code == DTYPE_INT6G64_BF16:
+        q_len, s_len = struct.unpack_from("!II", buf, offset)
+        offset += 8
+        n_elems = 1
+        for d in shape:
+            n_elems *= d
+        if _FAST_WIRE_LIB is not None and hasattr(_FAST_WIRE_LIB, "decode_int6_g64"):
+            q_arr = np.frombuffer(buf[offset : offset + q_len], dtype=np.uint8)
+            offset += q_len
+            s_arr = np.frombuffer(buf[offset : offset + s_len], dtype=np.uint16)
+            offset += s_len
+            out_u16 = np.empty(shape, dtype=np.uint16)
+            _FAST_WIRE_LIB.decode_int6_g64(
+                q_arr.ctypes.data_as(ctypes.c_void_p),
+                s_arr.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_size_t(n_elems // 64),
+                out_u16.ctypes.data_as(ctypes.c_void_p),
+            )
+            return (DTYPE_BF16, shape, out_u16), offset
+        g_shape = (*shape[:-1], shape[-1] // 64, 64)
+        s_shape = (*shape[:-1], shape[-1] // 64, 1)
+        q_np = _unpack_i6(buf[offset : offset + q_len], n_elems).reshape(g_shape)
+        offset += q_len
+        s_np = np.frombuffer(buf[offset : offset + s_len], dtype=np.float16).reshape(s_shape)
+        offset += s_len
+        y = q_np.astype(np.float32) * s_np.astype(np.float32)
+        return (DTYPE_BF16, shape, _f32_to_bf16_u16(y).reshape(shape)), offset
+
+    if code == DTYPE_INT8G64_BF16:
+        q_len, s_len = struct.unpack_from("!II", buf, offset)
+        offset += 8
+        n_elems = 1
+        for d in shape:
+            n_elems *= d
+        if _FAST_WIRE_LIB is not None:
+            q_arr = np.frombuffer(buf[offset : offset + q_len], dtype=np.int8)
+            offset += q_len
+            s_arr = np.frombuffer(buf[offset : offset + s_len], dtype=np.uint16)
+            offset += s_len
+            out_u16 = np.empty(shape, dtype=np.uint16)
+            _FAST_WIRE_LIB.decode_int8_g64(
+                q_arr.ctypes.data_as(ctypes.c_void_p),
+                s_arr.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_size_t(n_elems // 64),
+                out_u16.ctypes.data_as(ctypes.c_void_p),
+            )
+            return (DTYPE_BF16, shape, out_u16), offset
+        g_shape = (*shape[:-1], shape[-1] // 64, 64)
+        s_shape = (*shape[:-1], shape[-1] // 64, 1)
+        q_np = np.frombuffer(buf[offset : offset + q_len], dtype=np.int8).reshape(g_shape)
+        offset += q_len
+        s_np = np.frombuffer(buf[offset : offset + s_len], dtype=np.float16).reshape(s_shape)
+        offset += s_len
+        y = q_np.astype(np.float32) * s_np.astype(np.float32)
+        return (DTYPE_BF16, shape, _f32_to_bf16_u16(y).reshape(shape)), offset
 
     (data_len,) = struct.unpack_from("!I", buf, offset)
     offset += 4
@@ -355,7 +648,7 @@ def materialize_tensor_mx(entry: Tuple[int, Tuple[int, ...], Any]) -> mx.array:
         q_np, s_np = data
         y = (mx.array(q_np).astype(mx.float32) * mx.array(s_np).astype(mx.float32)) @ _get_wht64_mx()
         return y.astype(mx.bfloat16).reshape(shape)
-    if code == DTYPE_INT8G64_BF16:
+    if code in (DTYPE_INT8G64_BF16, DTYPE_INT6G64_BF16):
         q_np, s_np = data
         return (mx.array(q_np).astype(mx.bfloat16) * mx.array(s_np).astype(mx.bfloat16)).reshape(shape)
     if code == DTYPE_BF16:
@@ -415,6 +708,224 @@ def pack_tensors(
     return finish_pack(prepared, to_eval, meta_floats=meta_floats)
 
 
+def pack_h_bf16_cpu(
+    h_u16: np.ndarray,
+    shape: Tuple[int, ...],
+    quant_mode: str,
+    meta_floats: Dict[str, float] | None = None,
+    batch_items: List[Tuple[int, int, int]] | None = None,
+) -> bytes:
+    """Pure-CPU (Metal-thread-free!) WHT64/int8/raw quantization + bit-packing for `h`.
+
+    Designed to run on AsyncSender's background CPU thread so the MLX GPU worker thread
+    never launches a WHT GPU kernel or waits on bit-packing / serialization.
+    Bit-identical to GPU `_prepare_encode` + `_serialize_prepared`.
+    """
+    meta_floats = meta_floats or {}
+    can_g32 = len(shape) >= 2 and shape[-1] % 32 == 0
+    can_g64 = len(shape) >= 2 and shape[-1] % 64 == 0
+    can_wf = len(shape) >= 2 and shape[-1] == 8192
+    if _FAST_WIRE_LIB is not None and can_wf and quant_mode in ("wf6654", "wf6554"):
+        h_c = np.ascontiguousarray(h_u16, dtype=np.uint16)
+        ntok = h_c.size // 8192
+        tb = (6, 6, 5, 4) if quant_mode == "wf6654" else (6, 5, 5, 4)
+        t_arr = (ctypes.c_uint8 * 4)(*tb)
+        q_len = 4 + ntok * 32 * sum(b * 8 for b in tb)
+        s_len = ntok * 128 * 2
+        b_hdr_len = (4 + 12 * len(batch_items)) if batch_items is not None else 0
+        meta_enc = [(k.encode("ascii"), float(v)) for k, v in meta_floats.items()]
+        meta_bytes = sum(10 + len(kb) for kb, _ in meta_enc)
+        ndim = len(shape)
+        t_hdr_len = 7 + 2 + 4 * ndim + 8
+        total_len = b_hdr_len + t_hdr_len + q_len + s_len + meta_bytes
+        buf = bytearray(total_len)
+        off = 0
+        if batch_items is not None:
+            struct.pack_into("!I", buf, off, len(batch_items))
+            off += 4
+            for rid, sid, aux in batch_items:
+                struct.pack_into("!III", buf, off, int(rid), int(sid), int(aux))
+                off += 12
+        struct.pack_into("!HHH", buf, off, 1, len(meta_enc), 1)
+        off += 6
+        buf[off] = 104  # ord('h')
+        off += 1
+        struct.pack_into("!BB" + "I" * ndim + "II", buf, off, DTYPE_WF_G64_BF16, ndim, *shape, q_len, s_len)
+        off += 2 + 4 * ndim + 8
+        c_buf = (ctypes.c_char * total_len).from_buffer(buf)
+        base_addr = ctypes.addressof(c_buf)
+        _FAST_WIRE_LIB.encode_wf_g64(
+            h_c.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_size_t(ntok),
+            t_arr,
+            ctypes.c_void_p(base_addr + off),
+            ctypes.c_void_p(base_addr + off + q_len),
+        )
+        off += q_len + s_len
+        for kb, v in meta_enc:
+            struct.pack_into("!H", buf, off, len(kb))
+            off += 2
+            buf[off : off + len(kb)] = kb
+            off += len(kb)
+            struct.pack_into("!d", buf, off, v)
+            off += 8
+        del c_buf
+        return buf
+    if _FAST_WIRE_LIB is not None and (
+        (can_g64 and quant_mode in ("wht5", "wht6", "wht8", "int6", "int8"))
+        or (can_g32 and quant_mode in ("wht32_5", "wht32_4a"))
+    ):
+        h_c = np.ascontiguousarray(h_u16, dtype=np.uint16)
+        if quant_mode == "wht32_5":
+            ng = h_c.size // 32
+            dtype_code, q_len, s_len, c_fn = DTYPE_WHT32_5G32_BF16, ng * 20, ng * 2, _FAST_WIRE_LIB.encode_wht32_5_g32
+        elif quant_mode == "wht32_4a":
+            ng = h_c.size // 32
+            dtype_code, q_len, s_len, c_fn = DTYPE_WHT32_4AG32_BF16, ng * 16, ng * 4, _FAST_WIRE_LIB.encode_wht32_4a_g32
+        else:
+            ng = h_c.size // 64
+            s_len = ng * 2
+            if quant_mode == "wht5":
+                dtype_code, q_len, c_fn = DTYPE_WHT5G64_BF16, ng * 40, _FAST_WIRE_LIB.encode_wht5_g64
+            elif quant_mode == "wht6":
+                dtype_code, q_len, c_fn = DTYPE_WHT6G64_BF16, ng * 48, _FAST_WIRE_LIB.encode_wht6_g64
+            elif quant_mode == "int6":
+                dtype_code, q_len, c_fn = DTYPE_INT6G64_BF16, ng * 48, _FAST_WIRE_LIB.encode_int6_g64
+            elif quant_mode == "wht8":
+                dtype_code, q_len, c_fn = DTYPE_WHT8G64_BF16, ng * 64, _FAST_WIRE_LIB.encode_wht8_g64
+            else:
+                dtype_code, q_len, c_fn = DTYPE_INT8G64_BF16, ng * 64, _FAST_WIRE_LIB.encode_int8_g64
+        b_hdr_len = (4 + 12 * len(batch_items)) if batch_items is not None else 0
+        meta_enc = [(k.encode("ascii"), float(v)) for k, v in meta_floats.items()]
+        meta_bytes = sum(10 + len(kb) for kb, _ in meta_enc)
+        ndim = len(shape)
+        t_hdr_len = 7 + 2 + 4 * ndim + 8
+        total_len = b_hdr_len + t_hdr_len + q_len + s_len + meta_bytes
+        buf = bytearray(total_len)
+        off = 0
+        if batch_items is not None:
+            struct.pack_into("!I", buf, off, len(batch_items))
+            off += 4
+            for rid, sid, aux in batch_items:
+                struct.pack_into("!III", buf, off, int(rid), int(sid), int(aux))
+                off += 12
+        struct.pack_into("!HHH", buf, off, 1, len(meta_enc), 1)
+        off += 6
+        buf[off] = 104  # ord('h')
+        off += 1
+        struct.pack_into("!BB" + "I" * ndim + "II", buf, off, dtype_code, ndim, *shape, q_len, s_len)
+        off += 2 + 4 * ndim + 8
+        c_buf = (ctypes.c_char * total_len).from_buffer(buf)
+        base_addr = ctypes.addressof(c_buf)
+        c_fn(
+            h_c.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_size_t(ng),
+            ctypes.c_void_p(base_addr + off),
+            ctypes.c_void_p(base_addr + off + q_len),
+        )
+        off += q_len + s_len
+        for kb, v in meta_enc:
+            struct.pack_into("!H", buf, off, len(kb))
+            off += 2
+            buf[off : off + len(kb)] = kb
+            off += len(kb)
+            struct.pack_into("!d", buf, off, v)
+            off += 8
+        del c_buf
+        return buf
+
+    parts = [struct.pack("!HH", 1, len(meta_floats)), struct.pack("!H", 1), b"h"]
+    if quant_mode == "wht5" and can_g64:
+        if _FAST_WIRE_LIB is not None:
+            h_c = np.ascontiguousarray(h_u16, dtype=np.uint16)
+            ng = h_c.size // 64
+            q_arr = np.empty(ng * 40, dtype=np.uint8)
+            s_arr = np.empty(ng, dtype=np.uint16)
+            _FAST_WIRE_LIB.encode_wht5_g64(
+                h_c.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_size_t(ng),
+                q_arr.ctypes.data_as(ctypes.c_void_p),
+                s_arr.ctypes.data_as(ctypes.c_void_p),
+            )
+            q_bytes = q_arr.tobytes()
+            s_bytes = s_arr.tobytes()
+        else:
+            g_shape = (*shape[:-1], shape[-1] // 64, 64)
+            x = _bf16_u16_to_f32(h_u16).reshape(g_shape) @ _get_wht64_np()
+            amax = np.max(np.abs(x), axis=-1, keepdims=True)
+            scale = np.maximum(amax / 15.0, 1e-8).astype(np.float32)
+            q = (np.clip(np.rint(x / scale), -15.0, 15.0) + 15.0).astype(np.uint8)
+            q_bytes = _pack_u5(q)
+            s_bytes = scale.squeeze(-1).astype(np.float16).tobytes()
+        t_meta = struct.pack("!BB" + "I" * len(shape), DTYPE_WHT5G64_BF16, len(shape), *shape)
+        parts.append(t_meta + struct.pack("!II", len(q_bytes), len(s_bytes)) + q_bytes + s_bytes)
+    elif quant_mode == "wht6" and can_g64:
+        if _FAST_WIRE_LIB is not None:
+            h_c = np.ascontiguousarray(h_u16, dtype=np.uint16)
+            ng = h_c.size // 64
+            q_arr = np.empty(ng * 48, dtype=np.uint8)
+            s_arr = np.empty(ng, dtype=np.uint16)
+            _FAST_WIRE_LIB.encode_wht6_g64(
+                h_c.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_size_t(ng),
+                q_arr.ctypes.data_as(ctypes.c_void_p),
+                s_arr.ctypes.data_as(ctypes.c_void_p),
+            )
+            q_bytes = q_arr.tobytes()
+            s_bytes = s_arr.tobytes()
+        else:
+            g_shape = (*shape[:-1], shape[-1] // 64, 64)
+            x = _bf16_u16_to_f32(h_u16).reshape(g_shape) @ _get_wht64_np()
+            amax = np.max(np.abs(x), axis=-1, keepdims=True)
+            scale = np.maximum(amax / 31.0, 1e-8).astype(np.float32)
+            q = (np.clip(np.rint(x / scale), -31.0, 31.0) + 31.0).astype(np.uint8)
+            q_bytes = _pack_u6(q)
+            s_bytes = scale.squeeze(-1).astype(np.float16).tobytes()
+        t_meta = struct.pack("!BB" + "I" * len(shape), DTYPE_WHT6G64_BF16, len(shape), *shape)
+        parts.append(t_meta + struct.pack("!II", len(q_bytes), len(s_bytes)) + q_bytes + s_bytes)
+    elif quant_mode == "wht8" and can_g64:
+        g_shape = (*shape[:-1], shape[-1] // 64, 64)
+        x = _bf16_u16_to_f32(h_u16).reshape(g_shape) @ _get_wht64_np()
+        amax = np.max(np.abs(x), axis=-1, keepdims=True)
+        scale = np.maximum(amax / 127.0, 1e-8).astype(np.float32)
+        q_bytes = np.rint(x / scale).astype(np.int8).tobytes()
+        s_bytes = scale.squeeze(-1).astype(np.float16).tobytes()
+        t_meta = struct.pack("!BB" + "I" * len(shape), DTYPE_WHT8G64_BF16, len(shape), *shape)
+        parts.append(t_meta + struct.pack("!II", len(q_bytes), len(s_bytes)) + q_bytes + s_bytes)
+    elif quant_mode == "int6" and can_g64:
+        g_shape = (*shape[:-1], shape[-1] // 64, 64)
+        x = _bf16_u16_to_f32(h_u16).reshape(g_shape)
+        amax = np.max(np.abs(x), axis=-1, keepdims=True)
+        scale = np.maximum(amax / 31.0, 1e-8).astype(np.float32)
+        q = (np.clip(np.rint(x / scale), -31.0, 31.0) + 31.0).astype(np.uint8)
+        q_bytes = _pack_u6(q)
+        s_bytes = scale.squeeze(-1).astype(np.float16).tobytes()
+        t_meta = struct.pack("!BB" + "I" * len(shape), DTYPE_INT6G64_BF16, len(shape), *shape)
+        parts.append(t_meta + struct.pack("!II", len(q_bytes), len(s_bytes)) + q_bytes + s_bytes)
+    elif quant_mode == "int8" and can_g64:
+        g_shape = (*shape[:-1], shape[-1] // 64, 64)
+        x = _bf16_u16_to_f32(h_u16).reshape(g_shape)
+        amax = np.max(np.abs(x), axis=-1, keepdims=True)
+        scale = np.maximum(amax / 127.0, 1e-8).astype(np.float32)
+        q_bytes = np.rint(x / scale).astype(np.int8).tobytes()
+        s_bytes = scale.squeeze(-1).astype(np.float16).tobytes()
+        t_meta = struct.pack("!BB" + "I" * len(shape), DTYPE_INT8G64_BF16, len(shape), *shape)
+        parts.append(t_meta + struct.pack("!II", len(q_bytes), len(s_bytes)) + q_bytes + s_bytes)
+    else:
+        data = np.ascontiguousarray(h_u16, dtype=np.uint16).tobytes()
+        t_meta = struct.pack("!BB" + "I" * len(shape), DTYPE_BF16, len(shape), *shape)
+        parts.append(t_meta + struct.pack("!I", len(data)) + data)
+    for k, v in meta_floats.items():
+        kb = k.encode("ascii")
+        parts.append(struct.pack("!H", len(kb)))
+        parts.append(kb)
+        parts.append(struct.pack("!d", float(v)))
+    tensor_payload = b"".join(parts)
+    if batch_items is not None:
+        return pack_batch_payload(batch_items, tensor_payload)
+    return tensor_payload
+
+
 def unpack_tensors_np(payload: bytes) -> Tuple[Dict[str, Tuple[int, Tuple[int, ...], Any]], Dict[str, float]]:
     buf = memoryview(payload)
     n_t, n_m = struct.unpack_from("!HH", buf, 0)
@@ -462,6 +973,23 @@ def pack_batch_payload(
     return b"".join(hdr)
 
 
+def pack_tokens_batch_np(
+    items: List[Tuple[int, int, int]],
+    tok_rows: List[List[int]],
+) -> bytes:
+    """Pure-NumPy MSG_STEP_BATCH packer for int32 `tokens` (zero MLX array allocation on Rank 0)."""
+    arr = np.asarray(tok_rows, dtype=np.int32)
+    b, seq_len = arr.shape
+    raw = arr.tobytes()
+    tensor_payload = (
+        struct.pack("!HHH", 1, 0, 6)
+        + b"tokens"
+        + struct.pack("!BBIII", DTYPE_INT32, 2, b, seq_len, len(raw))
+        + raw
+    )
+    return pack_batch_payload(items, tensor_payload)
+
+
 def unpack_batch_payload_np(
     payload: bytes,
 ) -> Tuple[List[Tuple[int, int, int]], Dict[str, Tuple[int, Tuple[int, ...], Any]], Dict[str, float]]:
@@ -496,7 +1024,7 @@ def send_msg(
     hdr = struct.pack(_HDR_FMT, msg_type, flags, req_id, step_id, aux, len(payload))
     t0 = time.perf_counter()
     if payload:
-        # Zero-copy scatter send avoids concatenating hdr + payload into a new buffer
+        # Zero-copy scatter send (CPython releases GIL inside sendmsg/send)
         bufs = [memoryview(hdr), memoryview(payload)]
         total = len(hdr) + len(payload)
         sent_tot = 0

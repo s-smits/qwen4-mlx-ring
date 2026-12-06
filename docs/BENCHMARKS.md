@@ -1,62 +1,101 @@
 # Benchmarks, Quality Verification & Ablation Ledger
 
-All measurements below were collected on four fanless M1 MacBook Airs (two 16 GB, two 8 GB, `~50 W` total wall power) over 2.4 GHz Wi-Fi (802.11ax, 20 MHz channel 1, AWDL disabled via passive preferences) running `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (4-bit MoE, 8-bit attention/GDN, 6-bit `lm_head`, 40 layers = 30 GDN + 10 sparse QSA).
+All measurements below were collected on four fanless M1 MacBook Airs (two 16 GB, two 8 GB, `~50 W` total wall power) over 2.4 GHz Wi-Fi (802.11ax, `20 MHz` channel 1, `~30 Mbps` / `3.7 MB/s` real TCP, AWDL disabled via passive preferences) running `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (4-bit MoE, 8-bit attention/GDN, 6-bit `lm_head`, 40 layers = 30 GDN + 10 sparse QSA).
 
-## 1. Quality & Perplexity Gate (`1,024` Teacher-Forced Tokens)
+## 1. Strict 4-Metric Quality & Perplexity Gate (`1,024` Teacher-Forced Tokens)
 
-Every wire compression and KV quantization setting was evaluated against a frozen uncompressed **`K=0`, `bf16` wire, `bf16` KV, `B=1`** baseline (`benchmarks/refs/qwen4_1024_k0_bf16_ref.json`, `PPL = 1.1165`):
+Every wire compression and KV quantization setting is evaluated against a frozen uncompressed **`K=0`, `bf16` wire, `bf16` KV, `B=1`** baseline (`benchmarks/refs/qwen4_1024_k0_bf16_ref.json`, `PPL = 1.11655`, `n = 1,024`).
 
-The current verifier applies four limits to the unrounded measurements on the frozen reference. Mean absolute log-probability difference must be at most 0.0368 nats, its 95th percentile at most 0.220 nats, perplexity increase at most 0.0105, and top-1 agreement at least 97.46% (998 of 1,024 tokens). The table records the verdicts used when those runs were made.
+The verifier enforces all four limits simultaneously on unrounded aligned teacher-forced tokens:
+- Perplexity increase `ΔPPL ≤ +0.0105`
+- Mean absolute log-probability difference `mean |Δlp| ≤ 0.0368 nats`
+- 95th percentile absolute log-probability difference `p95 |Δlp| ≤ 0.220 nats`
+- Greedy top-1 agreement `≥ 97.46%` (`≥ 998 / 1,024` tokens)
 
-| Configuration | Wire Payload | `conc=8` True CWin (`1,024`t) | `conc=8` Wall (`1,024`t) | Greedy Top-1 Match (`n=1,024`) | Mean `|Δ logprob|` | Perplexity (`ΔPPL`) | Gate |
-| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| `bf16` wire, `R0/R1 bf16`, `R2 kv4`, `R3 kv8` | `80.0 KiB/hop` | `39.5 tok/s` | `31.1 tok/s` | `98.34%` | `0.0251 nats` | `1.1200 (+0.0035)` | Baseline KV floor |
-| `int8` wire, `R0/R1 bf16`, `R2 kv4`, `R3 kv8` | `33.8 KiB/hop` | `44.7 tok/s` | `37.5 tok/s` | `98.54%` | `0.0304 nats` | `1.1213 (+0.0048)` | PASS (`< 50 tok/s`) |
-| **`WHT64-int5`, `R0/R1 bf16`, `R2 kv4`, `R3 kv8`** | **`21.5 KiB/hop`** | **`53.5 tok/s`** | `49.7 tok/s` | **`97.85%`** | **`0.0308 nats`** | **`1.1226 (+0.0061)`** | **PASS (best quality)** |
-| **Default: `WHT64-int5`, `R0/R1/R3 kv8`, `R2 kv4`** | **`21.5 KiB/hop`** | **`52.9 tok/s`** | **`50.4 tok/s`** | **`97.46%`** | **`0.0368 nats`** | **`1.1270 (+0.0105)`** | **PASS (swap-safe `8x64k`)** |
-| `WHT64-int6`, `R0/R1/R3 kv8`, `R2 kv4` | `25.5 KiB/hop` | `45.1 tok/s` | `43.3 tok/s` | `96.97%` | `0.0359 nats` | `1.1278 (+0.0113)` | FAIL (`< 97%`, `< 50`) |
-| `asym545` (4-bit middle hop) | `19.5 KiB/hop` | `48.3 tok/s` | `44.4 tok/s` | `97.66%` | `0.0399 nats` | `1.1253 (+0.0088)` | Rejected (2x wire PPL) |
-| `rht2048-int4` | `17.4 KiB/hop` | `52.0 tok/s` | `43.5 tok/s` | `96.68%` | `0.0483 nats` | `1.1323 (+0.0157)` | FAIL (`< 97%`) |
-| `MoE top_k=6` (vs 8) | — | — | — | `92.58%` | `0.1077 nats` | `1.1969 (+0.0804)` | FAIL (severe drift) |
+| Configuration | Loop Payload | `conc=8` True CWin | `conc=8` Wall | Greedy Top-1 (`n=1,024`) | Mean `|Δlp|` | `p95 |Δlp|` | Perplexity (`ΔPPL`) | Strict 4-Metric Gate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| **Champion default: `wht665` (`wht6→wht6→wht5`), `CONNS=4`, `VO`, `BUF=2048`, `9/14/9/8`** | **`71.2 KB/loop`** | **`66.16 tok/s`** | **`56.58 tok/s`** | **`98.05%` (`1,004/1,024`)** | **`0.03648 nats`** | **`0.21626 nats`** | **`1.12585 (+0.0093)`** | **PASS (all 4)** |
+| `wht66_i6` (`wht6→wht6→int6`), `CONNS=4`, `9/14/9/8` | `75.2 KB/loop` | `65.26 tok/s` | `52.48 tok/s` | `97.56%` (`999/1,024`) | `0.03285 nats` | `0.19161 nats` | `1.12455 (+0.0080)` | **PASS (all 4)** |
+| `wht668` (`wht6→wht6→wht8`), `kv8/kv8/kv4/kv8`, `9/14/9/8` | `85.2 KB/loop` | — | — | `97.85%` (`1,002/1,024`) | `0.03179 nats` | `0.18996 nats` | `1.12435 (+0.0078)` | **PASS (all 4)** |
+| `wf_6_65` (4-bit mHC water-fill), `CONNS=4`, `9/14/9/8` | `68.2 KB/loop` | `64.22 tok/s` | `51.45 tok/s` | `96.97%` | `0.03821 nats` | `0.22887 nats` | `1.12925 (+0.0127)` | **FAIL** (all 4) |
+| `wf_665` (4-bit mHC water-fill), `CONNS=4`, `9/14/9/8` | `65.2 KB/loop` | `66.60 tok/s` | `55.73 tok/s` | `96.97%` | `0.03988 nats` | `0.24573 nats` | `1.13465 (+0.0181)` | **FAIL** (all 4) |
+| *Historical single-socket (`10/14/8/8`) baselines below:* | | | | | | | | |
+| `bf16` wire, `R0/R1 bf16`, `R2 kv4`, `R3 kv8` | `240.0 KiB/loop` | `39.5 tok/s` | `31.1 tok/s` | `98.34%` | `0.0251 nats` | — | `1.1200 (+0.0035)` | Baseline KV floor |
+| `int8` wire, `R0/R1 bf16`, `R2 kv4`, `R3 kv8` | `101.4 KiB/loop` | `44.7 tok/s` | `37.5 tok/s` | `98.54%` | `0.0304 nats` | — | `1.1213 (+0.0048)` | PASS (`< 50 tok/s`) |
+| `WHT64-int5`, `R0/R1 bf16`, `R2 kv4`, `R3 kv8` | `64.5 KiB/loop` | `53.5 tok/s` | `49.7 tok/s` | `97.85%` | `0.0308 nats` | — | `1.1226 (+0.0061)` | PASS (best prior quality) |
+| Prior default: `WHT64-int5`, `R0/R1/R3 kv8`, `R2 kv4` | `64.5 KiB/loop` | `52.9 tok/s` | `50.4 tok/s` | `97.46%` | `0.0368 nats` | — | `1.1270 (+0.0105)` | PASS (prior boundary) |
+| `WHT64-int6`, `R0/R1/R3 kv8`, `R2 kv4` | `76.5 KiB/loop` | `45.1 tok/s` | `43.3 tok/s` | `96.97%` | `0.0359 nats` | — | `1.1278 (+0.0113)` | FAIL (`< 97%`, `< 50`) |
+| `asym545` (4-bit middle hop) | `58.5 KiB/loop` | `48.3 tok/s` | `44.4 tok/s` | `97.66%` | `0.0399 nats` | — | `1.1253 (+0.0088)` | Rejected (`2×` wire PPL) |
+| `rht2048-int4` | `52.2 KiB/loop` | `52.0 tok/s` | `43.5 tok/s` | `96.68%` | `0.0483 nats` | — | `1.1323 (+0.0157)` | FAIL (`< 97%`) |
+| `MoE top_k=6` (vs 8) | — | — | — | `92.58%` | `0.1077 nats` | — | `1.1969 (+0.0804)` | FAIL (severe drift) |
 
 ![Activation compression Pareto](assets/03_activation_compression_pareto.png)
 
-## 2. Long-Context Scaling (`53 -> 63,757` Tokens) & Concurrency Curve
+## 2. Verified GPU, C & Transport Micro-Optimizations
 
-Measured on the locked default (`WHT64-int5`, `R0/R1/R3 kv8`, `R2 kv4`, `3`-bit draft `lm_head`):
+Every optimization below is verified bit-exact (`max_diff = 0.0` / `rollback_diff = 0.0` where applicable) and enabled by default in `scripts/cluster_ctl.sh`:
 
-| Prompt Tokens (`conc=8`) | Decode Tokens | True CWin TPS | GPU Sum (`R0+R1+R2+R3`) | Net (`ms`) | Notes |
-| ---: | ---: | ---: | ---: | ---: | --- |
-| `53` | `256` | **`57.08 tok/s`** | `150.0 ms` | `107.8 ms` | Dense QSA (`< 2,048` tokens) |
-| `53` | `1,024` | **`52.89 tok/s`** | `152.8 ms` | `120.5 ms` | Whole-request wall: **`50.38 tok/s`** |
-| `4,087` | `256` | `46.30 tok/s` | `180.6 ms` | `170.3 ms` | One-time `+30.6 ms` sparse QSA activation |
-| `16,770` | `256` | `42.47 tok/s` | `182.1 ms` | `176.1 ms` | `+1.5 ms` GPU vs `4.1k` (flat $O(1)$) |
-| **`63,757`** (`518,248` active) | **`1,024`** | **`42.83 tok/s`** | `208.3 ms` | `127.4 ms` | Flat vs `16.8k`; swap delta `+137/+141 MiB` on 8 GB nodes; prefill `75.9 min` |
+| Optimization | Module | Measured Impact |
+| --- | --- | --- |
+| **4-socket parallel TCP striping + zero-copy transport** | `src/protocol.py`, `src/worker.py`, `src/coordinator.py` | `QWEN4_TCP_CONNS=4` (`step_id % N` decode striping, `req_id % N` prefill FIFO), `VO` QoS, `2048 KB` buffers, zero-copy Unified Memory `h_out` handoff, zero-copy `bytearray` `recv_exact` + `wht665`: **`61.97 → 66.16 tok/s`** (`+4.19 tok/s`, `wall = 56.58 tok/s`, `net = 87.0 ms`, `TTFT p50 = 2,982 ms`) |
+| **Vectorized `ushort4` (bf16×4) Metal Zinc MoE router** | `src/zinc_kernels.py` | **`1.79×` faster** (`0.473 → 0.264 ms/layer`, `max_diff = 0.0`) |
+| **4-way GDN & 4-way QSA input fusion** | `src/stage_model.py` | Fuses GDN `in_proj_qkv+z+b+a` and QSA `q+k+v+indexer.index_qk_proj` |
+| **Zero-copy paired-slot GDN state reuse + lazy rollback** | `src/stage_model.py` | Reuses paired-slot `ssm_state` & `conv_state` with lazy `conv_input` rollback (`rollback_diff = 0.0`) |
+| **Native ARM64 NEON SIMD + GCD wire codec** | `src/fast_wire.c` | `~24–35 µs` WHT-64 encode/decode; raising GCD threshold `256 → 1,024` groups cuts 4-thread contention `p99` by **`-38%`** |
+| **`TILE_T=4` Split-K Gather-SDPA sparse QSA** | `src/gathered_qkv.py` | **`54.91 tok/s`** at matched `2,445`-tok sparse QSA (`0.98–1.36 ms/layer` across `64k–132k`) |
+| **Stage balance (`9/14/9/8` split)** | `src/shard_qwen4.py` | `R0+MTP = 44.9 ms` (`34.0 + 10.9`), `R1 = 42.7 ms`, `R2 = 29.6 ms`, `R3 = 26.7 ms` |
 
-Concurrency scaling (`p=53`, `gen=256`): `conc=1: 8.48 tok/s`, `conc=2: 16.02 tok/s`, `conc=4: 32.30 tok/s`, `conc=8: 57.08 tok/s` (`6.73x`).
+### Physical Network Bottleneck
+
+On 2.4 GHz `20 MHz` Wi-Fi (`~30 Mbps` / `3.7 MB/s` real TCP), `pure_wire` sits at `~42–50 ms/round` (`net = 87.0 ms` total including queuing). Moving the four nodes onto 5 GHz (`80 MHz`) Wi-Fi or an inexpensive 8-port Gigabit Ethernet switch drops `pure_wire` to `~1 ms`, removing the radio bottleneck and unlocking `~85–95 tok/s` on the same four M1 MacBook Airs.
+
+## 3. Long-Context Scaling (`53 → 63,757` Tokens) & Concurrency Curve
+
+| Prompt Tokens (`conc=8`) | Decode Tokens | True CWin TPS | Notes |
+| ---: | ---: | ---: | --- |
+| `53` (`wht665`, `CONNS=4`, `9/14/9/8`) | `256` | **`66.16 tok/s`** | Whole-request wall: **`56.58 tok/s`**, `net = 87.0 ms`, `TTFT p50 = 2,982 ms` |
+| `2,445` (`TILE_T=4` Split-K Gather-SDPA) | `256` | **`54.91 tok/s`** | Matched sparse-QSA (`0.98–1.36 ms/layer` at `64k–132k`) |
+| `53` (prior `wht5`, `10/14/8/8`, 1-socket) | `1,024` | `52.89 tok/s` | Whole-request wall: `50.38 tok/s`, GPU sum `152.8 ms`, `net = 120.5 ms` |
+| `4,087` (prior `wht5`, `10/14/8/8`) | `256` | `46.30 tok/s` | GPU sum `180.6 ms`, `net = 170.3 ms` |
+| `16,770` (prior `wht5`, `10/14/8/8`) | `256` | `42.47 tok/s` | `+1.5 ms` GPU vs `4.1k` (flat `O(1)`) |
+| **`63,757`** (`518,248` active tokens) | **`1,024`** | **`42.83 tok/s`** | Flat vs `16.8k`; swap delta `+137 / +141 MiB` on 8 GB nodes; prefill `75.9 min` |
+
+Concurrency scaling (`p=53`, `gen=256`, prior single-socket baseline): `conc=1: 8.48 tok/s`, `conc=2: 16.02 tok/s`, `conc=4: 32.30 tok/s`, `conc=8: 57.08 tok/s` (`6.73×`).
 
 ![Long-context plateau and efficiency](assets/05_long_context_and_efficiency.png)
 
-## 3. Fail-Closed 8 GB Survival Proofs
+## 4. Fail-Closed 8 GB Survival Proofs
 
 Every 8 GB survival gate runs `benchmarks/bench_8gb_soak.py` directly on an 8 GB MacBook Air and enforces `worst_peak < 6.20 GiB` and `worst_swap_delta < 100 MiB`:
 
 | Node & Config | Workload | Active Tokens | Peak MLX Memory | Swap Delta | Verdict |
 | --- | --- | ---: | ---: | ---: | --- |
-| Rank 2 (`kv4`, 8L / 2 QSA) | `8 x 64k` | `524,288` | `5.41 GiB` | `+83 MiB` | **PASS** |
-| Rank 2 (`kv4`, 8L / 2 QSA) | `2 x 128k` | `262,144` | `4.65 GiB` | `+83 MiB` | **PASS** |
-| Rank 3 (`kv8`, 8L / 2 QSA) | `8 x 64k` | `524,288` | `5.94 GiB` | `+0 MiB` | **PASS** |
-| Rank 3 (`kv8`, 8L / 2 QSA) | `2 x 128k` | `262,144` | `4.99 GiB` | `+0 MiB` | **PASS** |
-| Rank 2 (`K8/V4` asymmetric) | `8 x 64k` | `524,288` | `5.67 GiB` | `+466 MiB` | **FAIL** (8 GB swap cliff) |
-| Rank 2 (`kv8`) | `8 x 64k` | `524,288` | `6.04 GiB` | `+741 MiB` | **FAIL** |
-| Rank 3 (`bf16`) | `2 x 128k` | `262,144` | `6.54 GiB` | `+52 MiB` | **FAIL** (`>= 6.20 GiB`) |
+| Rank 2 (`kv4`, 8L / 2 QSA) | `8 × 64k` | `524,288` | `5.41 GiB` | `+83 MiB` | **PASS** |
+| Rank 2 (`kv4`, 8L / 2 QSA) | `2 × 128k` | `262,144` | `4.65 GiB` | `+83 MiB` | **PASS** |
+| Rank 3 (`kv8`, 8L / 2 QSA) | `8 × 64k` | `524,288` | `5.94 GiB` | `+0 MiB` | **PASS** |
+| Rank 3 (`kv8`, 8L / 2 QSA) | `2 × 128k` | `262,144` | `4.99 GiB` | `+0 MiB` | **PASS** |
+| Rank 2 (`K8/V4` asymmetric) | `8 × 64k` | `524,288` | `5.67 GiB` | `+466 MiB` | **FAIL** (8 GB swap cliff) |
+| Rank 2 (`kv8`) | `8 × 64k` | `524,288` | `6.04 GiB` | `+741 MiB` | **FAIL** |
+| Rank 3 (`bf16`) | `2 × 128k` | `262,144` | `6.54 GiB` | `+52 MiB` | **FAIL** (`≥ 6.20 GiB`) |
 
-## 4. Reproducing the Benchmarks
+## 5. Tested & Rejected (Honest Negative Results)
+
+| Rejected Change | Measured Result | Why Rejected |
+| --- | --- | --- |
+| `QWEN4_TCP_QOS=rd` | `+32–42 ms` ring `net` latency vs `vo` | Loses WMM Wi-Fi arbitration priority |
+| `wf_665` / `wf_6_65` (4-bit mHC water-filling) | `ΔPPL = +0.0181` / `+0.0127`, `top1 = 96.97%` | Missed strict 4-metric quality gate |
+| Equal-offset batched short-context QSA | `+0.06 ms` slower on M1 | Slower than native serial vector-attention at short context |
+| Fixed `K=2` / `K=3` & EcoSpec dynamic `K=2` | `-6.2` to `-19.1 tok/s` | Acceptance dropped (`83% → 60%`) and inflated ring queue latency |
+| `optimistic_mtp=true` | `-2.08 tok/s` (`+12.6 ms` serialized R0) | Serialized coda + MTP on Rank 0 |
+| `uint4` Zinc GU / 4-row DOWN Metal variants | Regressed kernel latency | Apple7 (M1) register spill |
+| Active `ifconfig awdl0 down` 1-second loop | `-7.29 tok/s` (`+38 ms` net) | Fights macOS `airportd`; passive preference disable won `+23.5 tok/s` |
+
+## 6. Reproducing the Benchmarks
 
 Run on Rank 0 (with the cluster running via `./scripts/cluster_ctl.sh start`):
 
 ```bash
-# 1. 1,024-token logprob/PPL gate + sustained conc=8 throughput
+# 1. Strict 4-metric 1,024-token logprob/PPL gate + sustained conc=8 throughput
 ./.venv/bin/python benchmarks/bench_final_1024_logprob.py \
   --mode eval --tokens 1024 --concs 8 --draft-k 1 --wire-int8 --min-tps 50.0
 

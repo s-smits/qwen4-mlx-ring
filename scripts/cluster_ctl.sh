@@ -17,7 +17,7 @@ source "$ENV_FILE"
 
 HTTP_PORT="${HTTP_PORT:-8127}"
 TOPOLOGY="${TOPOLOGY:-F}"
-WIRE_MODE="${WIRE_MODE:-wht5}"
+WIRE_MODE="${WIRE_MODE:-wht665}"
 KV_BITS="${KV_BITS:-8}"
 R2_KV_BITS="${R2_KV_BITS:-4}"
 R3_KV_BITS="${R3_KV_BITS:-8}"
@@ -27,6 +27,11 @@ MAX_RING_INFLIGHT="${MAX_RING_INFLIGHT:-16}"
 MAX_ACTIVE_TOKENS="${MAX_ACTIVE_TOKENS:-540672}"
 PLE_INTERLEAVED="${PLE_INTERLEAVED:-1}"
 PLE_CACHE_ROWS="${PLE_CACHE_ROWS:-65536}"
+QWEN4_TCP_CONNS="${QWEN4_TCP_CONNS:-4}"
+QWEN4_TCP_QOS="${QWEN4_TCP_QOS:-vo}"
+QWEN4_TCP_BUF_KB="${QWEN4_TCP_BUF_KB:-2048}"
+QWEN4_ZINC_MOE="${QWEN4_ZINC_MOE:-1}"
+QWEN4_ASYNC_EVAL_STRIDE="${QWEN4_ASYNC_EVAL_STRIDE:-2}"
 REMOTE_DIR="${REMOTE_DIR:-\$HOME/qwen4-mlx-ring}"
 REMOTE_PYTHON="${REMOTE_PYTHON:-\$HOME/qwen4-mlx-ring/.venv/bin/python}"
 
@@ -46,9 +51,10 @@ stop_host() {
       if [ -f \"\$pf\" ]; then
         pid=\$(cat \"\$pf\")
         if [ -n \"\$pid\" ] && kill -0 \"\$pid\" 2>/dev/null; then
-          kill \"\$pid\" 2>/dev/null || true
+          kids=\$(pgrep -P \"\$pid\" 2>/dev/null || true)
+          kill \$kids \"\$pid\" 2>/dev/null || true
           sleep 0.4
-          kill -9 \"\$pid\" 2>/dev/null || true
+          kill -9 \$kids \"\$pid\" 2>/dev/null || true
         fi
         rm -f \"\$pf\"
         echo \"[$host] stopped \$r pid \$pid\"
@@ -68,7 +74,7 @@ case "$cmd" in
       rsync -az --delete \
         --exclude '.git' --exclude '.venv' --exclude 'vendor' --exclude 'weights' \
         --exclude 'shards' --exclude 'hf-raw' --exclude 'pids' --exclude 'logs' \
-        --exclude 'cluster.env' --exclude '__pycache__' \
+        --exclude 'cluster.env' --exclude '__pycache__' --exclude '*.dylib' \
         "$REPO_ROOT/" "$host:$REMOTE_DIR/"
     done
     echo "Sync complete."
@@ -83,7 +89,7 @@ case "$cmd" in
     ;;
 
   start)
-    EXTRA_COORD=" --fast-verify --compile-mlp --micro-batch-max 4 --pipeline-slots 4 --adaptive-k0-at 2 --batch-draft-k 1 --wire-mode $WIRE_MODE"
+    EXTRA_COORD=" --fast-verify --compile-mlp --micro-batch-max 4 --pipeline-slots 4 --adaptive-k0-at 5 --batch-draft-k 1 --wire-mode $WIRE_MODE"
     EXTRA_WORKER=" --compile-mlp --async-unpack"
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -103,7 +109,7 @@ case "$cmd" in
       PLE_FLAGS="--ple-interleaved --ple-cache-rows $PLE_CACHE_ROWS"
     fi
 
-    echo "Starting 4-node Qwen4-35B-A3B MLX ring [Topology $TOPOLOGY, wire=$WIRE_MODE, kv=$KV_BITS/$KV_BITS/$R2_KV_BITS/$R3_KV_BITS]..."
+    echo "Starting 4-node Qwen4-35B-A3B MLX ring [Topology $TOPOLOGY, wire=$WIRE_MODE, conns=$QWEN4_TCP_CONNS, qos=$QWEN4_TCP_QOS, buf=${QWEN4_TCP_BUF_KB}KB, kv=$KV_BITS/$KV_BITS/$R2_KV_BITS/$R3_KV_BITS]..."
     echo "  R0=$R0_SSH ($R0_IP) -> R1=$R1_SSH ($R1_IP) -> R2=$R2_SSH ($R2_IP) -> R3=$R3_SSH ($R3_IP) -> R0"
 
     HOSTS=("$R0_SSH" "$R3_SSH" "$R2_SSH" "$R1_SSH")
@@ -120,7 +126,7 @@ case "$cmd" in
       rank="${RANKS[$i]}"
       cmd_args="${CMDS[$i]}"
       nohup ssh -n "${SSH_OPTS[@]}" -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$host" \
-        "mkdir -p $REMOTE_DIR/pids $REMOTE_DIR/logs; echo \$\$ > $REMOTE_DIR/pids/$rank.pid; sudo -n renice -n -10 \$\$ >/dev/null 2>&1 || true; exec env PYTHONPATH=$REMOTE_DIR/vendor:$REMOTE_DIR/src $REMOTE_PYTHON -u $REMOTE_DIR/$cmd_args > $REMOTE_DIR/logs/$rank.log 2>&1" \
+        "mkdir -p $REMOTE_DIR/pids $REMOTE_DIR/logs; echo \$\$ > $REMOTE_DIR/pids/$rank.pid; sudo -n renice -n -10 \$\$ >/dev/null 2>&1 || true; sudo -n sysctl -w net.inet.tcp.local_slowstart_flightsize=32 >/dev/null 2>&1 || true; exec caffeinate -i -s env QWEN4_ZINC_MOE=$QWEN4_ZINC_MOE QWEN4_TCP_CONNS=$QWEN4_TCP_CONNS QWEN4_TCP_QOS=$QWEN4_TCP_QOS QWEN4_TCP_BUF_KB=$QWEN4_TCP_BUF_KB QWEN4_ASYNC_EVAL_STRIDE=$QWEN4_ASYNC_EVAL_STRIDE PYTHONPATH=$REMOTE_DIR/vendor:$REMOTE_DIR/src $REMOTE_PYTHON -u $REMOTE_DIR/$cmd_args > $REMOTE_DIR/logs/$rank.log 2>&1" \
         >/dev/null 2>&1 < /dev/null &
       echo $! > "$PID_DIR/ssh_$rank.pid"
       printf "[%-10s %s] ssh_pid=%s\n" "$host" "$rank" "$!"
@@ -210,7 +216,7 @@ case "$cmd" in
     ;;
 
   *)
-    echo "Usage: $0 {sync|install-all|start [--wire-mode wht5|int8|bf16] [--kv-bits 8|0]|stop|restart|status|health|disable-awdl|enable-awdl}"
+    echo "Usage: $0 {sync|install-all|start [--wire-mode wht665|wht5|int8|bf16] [--kv-bits 8|0]|stop|restart|status|health|disable-awdl|enable-awdl}"
     exit 1
     ;;
 esac
