@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import mlx.core as mx
 import numpy as np
 
+from cluster_config import env_int, env_str, get_cluster_config
+
 _FAST_WIRE_LIB: Any = None
 try:
     _fw_path = Path(__file__).resolve().parent / "libfast_wire.dylib"
@@ -99,7 +101,8 @@ def read_swap_used_mb() -> float:
 
 
 def wire_flag_for_mode(mode: str) -> int:
-    cid = WIRE_MODES.get(mode, WIRE_MODES["wht665"])[0]
+    default_mode = get_cluster_config().transport.wire_mode
+    cid = WIRE_MODES.get(mode, WIRE_MODES.get(default_mode, WIRE_MODES["wht665"]))[0]
     return cid << FLAG_WIRE_SHIFT
 
 
@@ -181,8 +184,15 @@ def _unpack_i5(raw: memoryview, n_elems: int) -> np.ndarray:
 
 def tune_socket(sock: socket.socket) -> None:
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    qos = os.environ.get("QWEN4_TCP_QOS", "vo").lower()
-    tos_val, svc_val = {"vo": (0xB8, 4), "vi": (0x88, 3), "rd": (0x60, 6), "be": (0x00, 0)}.get(qos, (0xB8, 4))
+    tr = get_cluster_config().transport
+    qos = env_str("QWEN4_TCP_QOS", tr.tcp_qos).lower()
+    tos_val, svc_val = {
+        "vo": (0xB8, 4),
+        "vi": (0x88, 3),
+        "rd": (0x60, 6),
+        "be": (0x00, 0),
+        "default": (0x00, 0),
+    }.get(qos, (0x00, 0))
     for level, opt, val in (
         (socket.IPPROTO_IP, socket.IP_TOS, tos_val),
         (socket.SOL_SOCKET, 0x1116, svc_val),   # macOS SO_NET_SERVICE_TYPE
@@ -192,7 +202,7 @@ def tune_socket(sock: socket.socket) -> None:
             sock.setsockopt(level, opt, val)
         except OSError:
             pass
-    buf_kb = int(os.environ.get("QWEN4_TCP_BUF_KB", "2048") or "2048")
+    buf_kb = env_int("QWEN4_TCP_BUF_KB", tr.tcp_buf_kb)
     for sz in (buf_kb * 1024, 262144) if buf_kb > 0 else (2 * 1024 * 1024, 262144):
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sz)

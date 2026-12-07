@@ -59,7 +59,8 @@ Key mechanisms (all GPU and C micro-optimizations verified bit-exact):
 - **Lossless 3-bit draft `lm_head` (`src/stage_model.py`):** Cuts Rank 0 MTP draft latency (`+4.6 tok/s`) while verifying every drafted token against the exact 6-bit `lm_head`.
 - **Modular, hardened runtime (`-51.6%` LOC):** Cleanly split into `src/{coordinator,http_server,sampling,worker,stage_model,ple_store,gathered_qkv,protocol,zinc_kernels,watch_cluster}.py` + `src/fast_wire.c` (`~5,500` total lines) with inference-mode fused Metal GDN (`self.eval()`), per-layer prefill `mx.eval`, linear `step=2048` QSA indexer growth (eliminating the `131,073 → 262,144` power-of-2 cliff), uniform `RAM − 2,048 MiB` wired caps (`6,144 MiB` on 8 GB, `14,336 MiB` on 16 GB), exact dense→sparse crossing verification, ring-wide `FLAG_RESTORE_OK` prefix restore acknowledgement, session `MSG_RESET(0)` isolation, fail-closed wire bounds, and zero-sync PLE + KV-only MTP prefill priming (`187.1 tok/s` single-stream `8k` prefill over 2.4 GHz Wi-Fi).
 - **Reusable VRAM & wired-cap calculator (`scripts/vram_calc.py`):** Stdlib-only CLI calibrated to exact safetensors bytes, GDN states, QSA quantized KV (`step=2048`), and QSA indexer buffers; supports arbitrary splits (`--split`), RAM/KV configs, `--compare`, and `--solve-max` (projects up to `4 × 186k` / `8 × 90k` under the `6.00 GiB` wired cap on `10/14/8/8`; calculator projection, not yet soak-measured past `4 × 127k` / `8 × 64k`).
-- **Ethernet simplification playbook:** See [docs/ETHERNET_PLAYBOOK.md](docs/ETHERNET_PLAYBOOK.md) for everything that simplifies (`~850` lines of Wi-Fi codec/striping/AWDL code removed, raw `bf16` zero-loss wire) and speeds up (`4×–6×` prefill, `~18–20 tok/s` single-user, `~81–130+ tok/s` multi-user) on wired 1 GbE / 2.5 GbE.
+- **Two built-in transport/sharding profiles (`configs/wifi.json`, `configs/ethernet.json`, `src/cluster_config.py`):** Single source of truth loaded automatically across `coordinator.py`, `worker.py`, `protocol.py`, `ane_offload.py`, `stage_model.py`, `http_server.py`, `shard_qwen4.py`, `scripts/vram_calc.py`, `watch_cluster.py`, and `scripts/cluster_ctl.sh` via `--profile wifi|ethernet` (or `QWEN4_PROFILE` / `PROFILE` in `cluster.env`). Compare both profiles anytime with `./scripts/cluster_ctl.sh config compare`.
+- **Ethernet simplification playbook:** See [docs/ETHERNET_PLAYBOOK.md](docs/ETHERNET_PLAYBOOK.md) for everything that changes in `configs/ethernet.json` (`9/13/9/9` Pareto A split, raw `bf16` zero-loss wire, 1 TCP socket, 4 pipeline slots, `prefill_chunk=512`, `mtp_prime_tail_tokens=4096`, `~128.3+ tok/s` decode, `~446 tok/s` prefill) on wired 1 GbE / 2.5 GbE.
 - **Live TUI monitor (`src/watch_cluster.py`):** Zero-dependency ANSI grid connected to `/tap` and `/health` with rolling 3-second per-stream TPS and prefill progress bars.
 
 ![Layer placement and 8 GB survival](assets/02_layer_placement_and_resharding.png)
@@ -77,16 +78,16 @@ cp cluster.env.example cluster.env
 # 2. Sync code, install Python venv + pinned mlx-vlm/oMLX kernels, and build libfast_wire.dylib on all 4 nodes
 ./scripts/cluster_ctl.sh install-all
 
-# 3. On Rank 1 (the 16 GB node with >= 50 GB free disk), download & shard the checkpoint
+# 3. On Rank 1 (the 16 GB node with >= 50 GB free disk), download & shard for your profile (wifi=10/12/9/9, ethernet=9/13/9/9)
 ./.venv/bin/huggingface-cli download mlx-community/Qwen4-35B-A3B-oQ4e-mtp --local-dir ./hf-raw
-./.venv/bin/python src/shard_qwen4.py --src ./hf-raw --out ./shards --topology F --custom-split 9,14,9,8 --ple-interleaved
+./.venv/bin/python src/shard_qwen4.py --src ./hf-raw --out ./shards --profile wifi --ple-interleaved
 ./scripts/distribute_shards.sh ./shards
 
-# 4. (Recommended on Wi-Fi) Disable passive macOS AWDL channel-hopping
+# 4. (Recommended on Wi-Fi only; skipped automatically by --profile ethernet) Disable passive macOS AWDL channel-hopping
 ./scripts/cluster_ctl.sh disable-awdl
 
-# 5. Start the 4-node ring and verify health
-./scripts/cluster_ctl.sh start
+# 5. Start the 4-node ring with your chosen profile and verify health
+./scripts/cluster_ctl.sh start --profile wifi       # or: --profile ethernet
 ./scripts/cluster_ctl.sh health
 
 # 6. Optional: attach the live multi-stream TUI monitor

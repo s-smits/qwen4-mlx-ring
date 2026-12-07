@@ -31,7 +31,16 @@ import json
 import math
 import sys
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+for _cp in (str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent / "src")):
+    if _cp not in sys.path:
+        sys.path.insert(0, _cp)
+try:
+    from cluster_config import load_cluster_config
+except Exception:
+    load_cluster_config = None  # type: ignore[assignment]
 
 # ---------------- Qwen4-35B-A3B-oQ4e-mtp Ground-Truth Constants ---------------- #
 
@@ -95,8 +104,26 @@ PRESETS: Dict[str, dict] = {
         "kv_bits": [8, 8, 4, 4],
     },
     "balanced-10-12-9-9-q84": {
-        "desc": "4-Air balanced 10/12/9/9 (R2=9L Q4, R3=9L K8/V4; 2 QSA/8G Air, 5.63/6.00 GiB @ 4x128Ki)",
+        "desc": "Wi-Fi default 10/12/9/9 (R2=9L Q4, R3=9L K8/V4; 2 QSA/8G Air, 5.46/5.71 GiB @ 4x128Ki)",
         "split": [10, 12, 9, 9],
+        "ram_gb": [16, 16, 8, 8],
+        "kv_bits": [8, 8, 4, 84],
+    },
+    "ethernet-9-13-9-9-q84": {
+        "desc": "Ethernet Pareto A default 9/13/9/9 (R0/R1 balanced within 0.4 ms; 5.46/5.71 GiB @ 4x128Ki, 128.3+ tok/s)",
+        "split": [9, 13, 9, 9],
+        "ram_gb": [16, 16, 8, 8],
+        "kv_bits": [8, 8, 4, 84],
+    },
+    "ethernet-9-12-10-9-q84": {
+        "desc": "Ethernet Pareto B 9/12/10/9 (peak prefill 482 tok/s + 128.3 tok/s dec; tight 5.93 GiB on 8G R2 @ 4x128Ki)",
+        "split": [9, 12, 10, 9],
+        "ram_gb": [16, 16, 8, 8],
+        "kv_bits": [8, 8, 4, 84],
+    },
+    "ethernet-8-12-10-10-q84": {
+        "desc": "Ethernet equalized 8/12/10/10 (134-138 tok/s; 3 QSA on R3 -> cap <=4x64k on 8G or use 4x16G)",
+        "split": [8, 12, 10, 10],
         "ram_gb": [16, 16, 8, 8],
         "kv_bits": [8, 8, 4, 84],
     },
@@ -518,17 +545,19 @@ def main() -> None:
         description="Reusable VRAM & wired-memory calculator for Qwen4 distributed MLX ring setups.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("--preset", choices=sorted(PRESETS.keys()), default="live-10-14-8-8", help="Named cluster preset.")
-    ap.add_argument("--split", type=str, default=None, help="Topology F layer split R0/R1/R2/R3 (e.g. 10/14/8/8 or 12/14/7/7).")
+    ap.add_argument("--profile", type=str, default=None, help="Load split/RAM/KV/chunk/PLE directly from configs/<profile>.json (wifi | ethernet).")
+    ap.add_argument("--config", type=str, default=None, help="Load split/RAM/KV/chunk/PLE directly from an explicit JSON profile config.")
+    ap.add_argument("--preset", choices=sorted(PRESETS.keys()), default="balanced-10-12-9-9-q84", help="Named cluster preset.")
+    ap.add_argument("--split", type=str, default=None, help="Topology F layer split R0/R1/R2/R3 (e.g. 10/12/9/9 or 9/13/9/9).")
     ap.add_argument("--ram", type=str, default=None, help="Node RAM in GiB per rank (e.g. 16,16,8,8).")
-    ap.add_argument("--kv-bits", type=str, default=None, help="KV bits per rank (0/16=bf16, 8, 84=K8/V4, 4), e.g. 8,8,4,8.")
+    ap.add_argument("--kv-bits", type=str, default=None, help="KV bits per rank (0/16=bf16, 8, 84=K8/V4, 4), e.g. 8,8,4,84.")
     ap.add_argument("--weights-gb", type=str, default=None, help="Optional exact weight shard sizes in GiB per rank (e.g. 6.0,7.1,3.7,3.7).")
     ap.add_argument("--conc", type=int, default=4, help="Concurrent active requests (default: 4).")
     ap.add_argument("--ctx", type=int, default=None, help="Total context tokens per slot (prompt + gen). Overrides --prompt/--gen.")
     ap.add_argument("--prompt", type=int, default=130044, help="Prompt tokens per slot (default: 130,044 = 131,072 - 1,028).")
     ap.add_argument("--gen", type=int, default=1028, help="Generated tokens per slot (default: 1,028).")
-    ap.add_argument("--chunk", type=int, default=128, help="Prefill chunk size (default: 128).")
-    ap.add_argument("--ple-rows", type=int, default=524288, help="PLE LRU slab rows on Rank 1 (default: 524,288).")
+    ap.add_argument("--chunk", type=int, default=None, help="Prefill chunk size (default: from --profile or 128).")
+    ap.add_argument("--ple-rows", type=int, default=None, help="PLE LRU slab rows on Rank 1 (default: from --profile or 524,288).")
     ap.add_argument("--prefix-slots", type=int, default=0, help="Extra cached prefix slots held alongside active requests.")
     ap.add_argument("--prefix-len", type=int, default=0, help="Average tokens per cached prefix slot.")
     ap.add_argument("--no-per-layer-eval", action="store_true", help="Model legacy 3-layer unevaluated Metal graph spike.")
@@ -541,6 +570,20 @@ def main() -> None:
     args = ap.parse_args()
 
     p = PRESETS[args.preset]
+    cfg = None
+    if args.profile or args.config:
+        if load_cluster_config is None:
+            sys.exit("Error: cluster_config module not found; cannot load --profile/--config")
+        cfg = load_cluster_config(profile=args.profile, config_path=args.config, activate=False)
+        p = {
+            "desc": f"Profile '{cfg.profile}' ({cfg.source_path.name}): {cfg.sharding.split_label}",
+            "split": list(cfg.sharding.split),
+            "ram_gb": [int(x) for x in cfg.sharding.ram_gb],
+            "kv_bits": list(cfg.sharding.kv_bits),
+        }
+    eff_chunk = args.chunk if args.chunk is not None else (cfg.pipeline.prefill_chunk if cfg is not None else 128)
+    eff_ple_rows = args.ple_rows if args.ple_rows is not None else (cfg.model.ple_cache_rows if cfg is not None else 524288)
+    eff_os_res = args.os_reserve_gb if args.os_reserve_gb is not None else ((cfg.model.os_reserve_mb / 1024.0) if cfg is not None else None)
     split = parse_csv_ints(args.split) if args.split else list(p["split"])
     ram_gb = parse_csv_ints(args.ram) if args.ram else list(p["ram_gb"])
     kv_bits = parse_csv_ints(args.kv_bits) if args.kv_bits else list(p["kv_bits"])
@@ -563,13 +606,13 @@ def main() -> None:
     gen_tok = None if args.ctx is not None else args.gen
 
     common_kw = dict(
-        chunk=args.chunk,
-        ple_rows=args.ple_rows,
+        chunk=eff_chunk,
+        ple_rows=eff_ple_rows,
         prefix_slots=args.prefix_slots,
         prefix_len=args.prefix_len,
         per_layer_eval=not args.no_per_layer_eval,
         indexer_geometric=bool(args.geometric_indexer) and not bool(args.linear_indexer),
-        os_reserve_gb=args.os_reserve_gb,
+        os_reserve_gb=eff_os_res,
         weights_override_gb=weights_override,
     )
 
@@ -637,10 +680,11 @@ def main() -> None:
         print(json.dumps(out, indent=2))
         return
 
+    label = f"profile:{cfg.profile}" if cfg is not None else args.preset
     title = (
         f"Custom ({'/'.join(map(str, split))} | RAM={','.join(map(str, ram_gb))}G | KV={','.join(map(str, kv_bits))})"
         if (args.split or args.ram or args.kv_bits)
-        else f"{args.preset}: {p['desc']}"
+        else f"{label}: {p['desc']}"
     )
     print_table(title, ests, args.conc, ctx_tokens, prompt_tok, gen_tok)
 

@@ -23,6 +23,8 @@ _CONFIG_BOUNDS = (
     ("default_dry_allowed_length", 1, 32, int), ("default_dry_penalty_last_n", 0, 16384, int),
     ("default_max_thinking_tokens", 0, 32768, int), ("micro_batch_max", 1, 8, int),
     ("pipeline_slots", 1, 8, int), ("batch_draft_k", 0, 4, int),
+    ("default_prefill_chunk", 16, 1024, int), ("default_draft_k", 0, 6, int),
+    ("mtp_prime_tail_tokens", 0, 131072, int),
 )
 
 
@@ -50,9 +52,10 @@ class ChatReq(BaseModel):
     tool_choice: Optional[Any] = None
     enable_thinking: Optional[bool] = None
     reasoning_effort: Optional[Union[str, float]] = None
-    draft_k: int = 4
+    draft_k: Optional[int] = None
     min_cum_prob: Optional[float] = None
-    wire_int8: bool = True
+    wire_int8: Optional[bool] = None
+    prefill_chunk: Optional[int] = None
     fast_verify: Optional[bool] = True
 
 
@@ -61,10 +64,10 @@ class BenchReq(BaseModel):
     prompt: str = "Write a concise Python function implementing quicksort with type annotations and explain its time complexity."
     max_tokens: int = 64
     temperature: float = 0.0
-    draft_k: int = 4
+    draft_k: Optional[int] = None
     min_cum_prob: Optional[float] = None
-    wire_int8: bool = True
-    prefill_chunk: int = 128
+    wire_int8: Optional[bool] = None
+    prefill_chunk: Optional[int] = None
     fast_verify: Optional[bool] = True
     use_chat_template: bool = True
     reasoning_effort: Optional[str] = "off"
@@ -88,9 +91,17 @@ def create_app(coord: Any) -> FastAPI:
             "status": "degraded" if coord._ring_stalled else "ok",
             "ready": not coord._ring_stalled,
             "version": "qwen4-ring-v3",
+            "profile": getattr(coord, "profile", "wifi"),
+            "layer_split": coord.cluster_config.sharding.split_label if getattr(coord, "cluster_config", None) is not None else "unknown",
             "topology": coord.model.topology if coord.model is not None else "unknown",
             "model": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
             "wire_mode": coord.wire_mode,
+            "pipeline_slots": coord.pipeline_slots,
+            "micro_batch_max": coord.micro_batch_max,
+            "prefill_chunk": getattr(coord, "default_prefill_chunk", 128),
+            "default_draft_k": getattr(coord, "default_draft_k", 4),
+            "mtp_prime_tail_tokens": getattr(coord, "mtp_prime_tail_tokens", 0),
+            "tcp_conns": coord.cluster_config.transport.tcp_conns if getattr(coord, "cluster_config", None) is not None else 4,
             "mtp_loaded": coord.load_mtp,
             "draft_lm_head_bits": coord.draft_lm_head_bits,
             "kv_bits": coord.kv_bits,
@@ -176,7 +187,11 @@ def create_app(coord: Any) -> FastAPI:
         gen_kw = dict(
             max_tokens=eff_max,
             temperature=coord.default_temperature if req.temperature is None else float(req.temperature),
-            draft_k=req.draft_k, min_cum_prob=req.min_cum_prob, wire_int8=req.wire_int8, fast_verify=req.fast_verify,
+            draft_k=coord.default_draft_k if req.draft_k is None else int(req.draft_k),
+            min_cum_prob=req.min_cum_prob,
+            wire_int8=coord.default_wire_int8 if req.wire_int8 is None else bool(req.wire_int8),
+            prefill_chunk=max(1, min(int(coord.default_prefill_chunk if req.prefill_chunk is None else req.prefill_chunk), 1024)),
+            fast_verify=req.fast_verify,
             parse_channels=True, start_in_thinking=start_in_thinking, tools=req.tools,
             top_p=coord.default_top_p if req.top_p is None else float(req.top_p),
             top_k=coord.default_top_k if req.top_k is None else int(req.top_k),
@@ -240,9 +255,13 @@ def create_app(coord: Any) -> FastAPI:
         if len(prompt_ids) >= MAX_CONTEXT_TOKENS:
             raise HTTPException(status_code=400, detail=f"context_length_exceeded: {len(prompt_ids)} >= {MAX_CONTEXT_TOKENS}")
         eff_max = max(1, min(int(req.max_tokens), MAX_CONTEXT_TOKENS - len(prompt_ids)))
+        eff_chunk = coord.default_prefill_chunk if req.prefill_chunk is None else int(req.prefill_chunk)
         active_req, fut = coord.submit_generate(
-            prompt_ids, max_tokens=eff_max, temperature=req.temperature, draft_k=req.draft_k,
-            min_cum_prob=req.min_cum_prob, wire_int8=req.wire_int8, prefill_chunk=max(1, min(int(req.prefill_chunk), 1024)),
+            prompt_ids, max_tokens=eff_max, temperature=req.temperature,
+            draft_k=coord.default_draft_k if req.draft_k is None else int(req.draft_k),
+            min_cum_prob=req.min_cum_prob,
+            wire_int8=coord.default_wire_int8 if req.wire_int8 is None else bool(req.wire_int8),
+            prefill_chunk=max(1, min(eff_chunk, 1024)),
             fast_verify=req.fast_verify, parse_channels=False, collect_logprobs=req.collect_logprobs, force_tokens=req.force_tokens,
         )
         try:

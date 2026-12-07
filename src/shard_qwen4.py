@@ -37,8 +37,11 @@ import numpy as np
 _SRC_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SRC_DIR.parent
 _VENDOR_DIR = Path(os.environ.get("QWEN4_VENDOR_DIR", str(_REPO_ROOT / "vendor")))
-if str(_VENDOR_DIR) not in sys.path:
-    sys.path.insert(0, str(_VENDOR_DIR))
+for _p in (str(_SRC_DIR), str(_VENDOR_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from cluster_config import load_cluster_config  # noqa: E402
 
 METADATA_FILES = (
     "config.json",
@@ -238,25 +241,33 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--src", type=str, required=True, help="Downloaded HF checkpoint dir")
     p.add_argument("--out", type=str, required=True, help="Output base directory (e.g. ./shards)")
-    p.add_argument("--topology", type=str, default="F", choices=["A", "F", "a", "f"])
+    p.add_argument("--profile", type=str, default=None, help="Cluster profile config (wifi | ethernet) to supply topology & split")
+    p.add_argument("--config", type=str, default=None, help="Explicit JSON cluster config path")
+    p.add_argument("--topology", type=str, default=None, choices=["A", "F", "a", "f"])
     p.add_argument(
         "--custom-split",
         type=str,
         default=None,
-        help="Optional layer counts: F='r0_coda,r1,r2,r3' (default 10,14,8,8) or A='pre,r1,r2,r3,coda'",
+        help="Optional layer counts: F='r0_coda,r1,r2,r3' (e.g. 10,12,9,9 or 9,13,9,9) or A='pre,r1,r2,r3,coda'",
     )
     p.add_argument(
         "--ple-interleaved",
         action="store_true",
         help="Also materialize single-page-fault interleaved PLE store alongside ple_ngram.safetensors",
     )
-    p.add_argument("--ple-cache-rows", type=int, default=65536, help="LRU cache_rows for interleaved PLE manifest")
+    p.add_argument("--ple-cache-rows", type=int, default=None, help="LRU cache_rows for interleaved PLE manifest")
     p.add_argument("--ranks", type=str, default="0,1,2,3", help="Comma-separated ranks to write (default: 0,1,2,3)")
     p.add_argument("--skip-ple", action="store_true", help="Skip rewriting 11.92 GiB PLE table (reuse existing)")
     args = p.parse_args()
 
-    topo = args.topology.upper()
-    stage_specs = build_stage_specs(topo, args.custom_split)
+    cfg = load_cluster_config(profile=args.profile, config_path=args.config, activate=False) if (args.profile or args.config) else None
+    topo = (args.topology or (cfg.topology if cfg is not None else "F")).upper()
+    custom_split = args.custom_split if args.custom_split is not None else (cfg.sharding.custom_split if cfg is not None else None)
+    if args.ple_cache_rows is None:
+        args.ple_cache_rows = cfg.model.ple_cache_rows if cfg is not None else 524288
+    if cfg is not None:
+        print(f"Loaded profile '{cfg.profile}' ({cfg.source_path}): topology={topo}, split={custom_split}", flush=True)
+    stage_specs = build_stage_specs(topo, custom_split)
     src_dir = Path(args.src).expanduser().resolve()
     out_base = Path(args.out).expanduser().resolve()
     t0 = time.perf_counter()

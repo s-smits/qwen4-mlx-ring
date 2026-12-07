@@ -18,10 +18,12 @@ import mlx.nn as nn
 import numpy as np
 
 _CLUSTER_DIR = Path.home() / ".qwen4-cluster"
-_ASYNC_EVAL_STRIDE = int(os.environ.get("QWEN4_ASYNC_EVAL_STRIDE", "2") or "2")
 for _p in (str(_CLUSTER_DIR / "vendor"), str(_CLUSTER_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+from cluster_config import env_bool, env_int, get_cluster_config  # noqa: E402
+_ASYNC_EVAL_STRIDE = env_int("QWEN4_ASYNC_EVAL_STRIDE", get_cluster_config().model.async_eval_stride)
 
 from mlx_vlm.models.cache import ArraysCache  # noqa: E402
 from mlx_vlm.models.qwen3_5 import language as q35_language  # noqa: E402
@@ -153,18 +155,24 @@ class Qwen4StageModel(nn.Module):
         rank: int,
         stage_dir: Path,
         *,
-        draft_lm_head_bits: int = 0,
-        kv_bits: int = 0,
-        ple_interleaved: bool = True,
-        ple_cache_rows: int = 524288,
-        compile_mlp: bool = True,
+        draft_lm_head_bits: Optional[int] = None,
+        kv_bits: Optional[int] = None,
+        ple_interleaved: Optional[bool] = None,
+        ple_cache_rows: Optional[int] = None,
+        compile_mlp: Optional[bool] = None,
         **_unused: Any,
     ) -> None:
         super().__init__()
+        cfg = get_cluster_config()
+        global _ASYNC_EVAL_STRIDE
+        _ASYNC_EVAL_STRIDE = env_int("QWEN4_ASYNC_EVAL_STRIDE", cfg.model.async_eval_stride)
         self.rank = rank
         self.stage_dir = stage_dir
-        self.kv_bits = int(kv_bits)
-        self.draft_lm_head_bits = int(draft_lm_head_bits)
+        self.kv_bits = cfg.kv_bits_for_rank(rank) if kv_bits is None else int(kv_bits)
+        self.draft_lm_head_bits = cfg.model.draft_lm_head_bits if draft_lm_head_bits is None else int(draft_lm_head_bits)
+        ple_interleaved = cfg.model.ple_interleaved if ple_interleaved is None else bool(ple_interleaved)
+        ple_cache_rows = cfg.model.ple_cache_rows if ple_cache_rows is None else int(ple_cache_rows)
+        compile_mlp = cfg.model.compile_mlp if compile_mlp is None else bool(compile_mlp)
         raw_cfg = json.loads((stage_dir / "config.json").read_text())
         self.raw_cfg = raw_cfg
         self.text: TextConfig = ModelConfig.from_dict(raw_cfg).text_config
@@ -263,7 +271,7 @@ class Qwen4StageModel(nn.Module):
         compiled_mlps = zinc_mlps = 0
         if compile_mlp:
             wrap_zinc = None
-            if os.environ.get("QWEN4_ZINC_MOE", "1").strip().lower() not in ("0", "false", "no", "off"):
+            if env_bool("QWEN4_ZINC_MOE", cfg.model.zinc_moe):
                 try:
                     from zinc_kernels import wrap_zinc_moe as wrap_zinc
                 except Exception:

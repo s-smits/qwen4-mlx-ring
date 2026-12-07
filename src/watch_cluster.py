@@ -299,6 +299,10 @@ class LiveGridApp:
         parts = [f"Qwen4 Ring [{'LIVE' if conn else 'OFFLINE'}]"]
         conc_s = f"conc={active_n}/{max_c}" if max_c else f"conc={active_n}"
         parts.append(conc_s + (f" ({prefill_n} pref)" if prefill_n else ""))
+        if conn and h.get("profile"):
+            p_lbl = str(h["profile"]).upper()
+            sp_lbl = str(h.get("layer_split") or "")
+            parts.append(f"{p_lbl} {sp_lbl}".strip())
         if conn and h.get("wire_mode"):
             parts.append(str(h["wire_mode"]))
         parts.append(f"agg={agg_tps:5.1f} tok/s")

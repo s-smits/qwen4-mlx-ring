@@ -1,0 +1,68 @@
+{
+  "profile": "ethernet",
+  "description": "Wired 1/2.5 GbE switched Ethernet (~3 ms ring comms): raw bf16 wire (0.0000 drift), 1 TCP socket, 4 pipeline slots, chunk=512, Topology F 9/13/9/9 Pareto A split",
+  "topology": "F",
+  "sharding": {
+    "split": [9, 13, 9, 9],
+    "split_label": "9/13/9/9",
+    "custom_split": "9,13,9,9",
+    "stage_dir_suffix": "-9-13-9-9",
+    "r1_stage_dir_suffix": "-9-13-9-9",
+    "qsa_per_rank": [3, 3, 2, 2],
+    "ram_gb": [16, 16, 8, 8],
+    "kv_bits": [8, 8, 4, 84],
+    "alternative_splits": {
+      "equalized_short_ctx_or_all16": [8, 12, 10, 10],
+      "no_reshard_10_12_9_9": [10, 12, 9, 9]
+    }
+  },
+  "transport": {
+    "wire_mode": "raw",
+    "default_wire_int8": false,
+    "tcp_conns": 1,
+    "tcp_qos": "be",
+    "tcp_buf_kb": 2048,
+    "tcp_local_slowstart_flightsize": 0,
+    "awdl_killer": false
+  },
+  "pipeline": {
+    "pipeline_slots": 4,
+    "micro_batch_max": 4,
+    "max_concurrency": 16,
+    "max_ring_inflight": 16,
+    "max_active_tokens": 540672,
+    "prefill_chunk": 512,
+    "default_draft_k": 3,
+    "adaptive_k0_at": 5,
+    "batch_draft_k": 1,
+    "mtp_prime_tail_tokens": 4096,
+    "fast_verify": true
+  },
+  "ane": {
+    "prefill_mode": "auto",
+    "prefill_min_tokens": 256,
+    "decode_mode": "auto",
+    "decode_net_threshold_ms": 35.0,
+    "decode_min_inflight_batches": 2,
+    "decode_r0_q_threshold_ms": 15.0
+  },
+  "model": {
+    "draft_lm_head_bits": 4,
+    "ple_interleaved": true,
+    "ple_cache_rows": 524288,
+    "compile_mlp": true,
+    "async_unpack": true,
+    "zinc_moe": true,
+    "async_eval_stride": 2,
+    "os_reserve_mb": 2048
+  },
+  "expected_metrics": {
+    "ring_comms_ms": "1.8-3.3 (raw bf16 across 3 hops)",
+    "wire_delta_ppl": 0.0,
+    "single_user_tps": "15.0 (K=1) / 18-21 (K=2..3)",
+    "conc8_tps": "95.2 (4xB=2, ANE decode ON)",
+    "saturated_decode_tps": "128.3+ (4xB=4, conc=16, ANE decode ON)",
+    "sustained_prefill_tps": "446 (chunk=512, ANE V2)",
+    "ram_4x128k_r2_r3_gib": [5.46, 5.71]
+  }
+}

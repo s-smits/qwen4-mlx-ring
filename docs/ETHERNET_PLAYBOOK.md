@@ -81,8 +81,8 @@ The `~13–19 ms` gap between the two 16 GB nodes and the two 8 GB nodes is driv
 - **Day-1 Checklist:**
   1. Assign static IPs `10.10.10.{10..13}/24` on the USB-C Ethernet interfaces (optional `mtu 9000`) and verify `< 0.5 ms` ping between adjacent ranks.
   2. Put macOS 27 on Rank 0 (or upgrade Rank 0 to macOS 27) for single-conv `1×248,320` ANE decode (`11.9 ms` loaded).
-  3. Switch `cluster_ctl.sh` to `--wire-mode raw`, `QWEN4_TCP_CONNS=1`, `QWEN4_TCP_QOS=default`, `--pipeline-slots 4 --micro-batch-max 4 --max-concurrency 16`, `prefill_chunk=512`, and skip `awdl_killer`.
-  4. Reshard `10/12/9/9 → 9/13/9/9` (1 GDN layer `L30` moved `R0 → R1`; zero 8 GB RAM increase) for **`~128+ tok/s`** with full `4×128k` safety — or `8/12/10/10` (`~134–138+ tok/s`) only if you cap context to `≤ 4×64k` / `16×4k` or run four 16 GB Macs.
+  3. Launch with the built-in Ethernet profile (`./scripts/cluster_ctl.sh start --profile ethernet` or `PROFILE="ethernet"` in `cluster.env`), which loads [configs/ethernet.json](../configs/ethernet.json) across `coordinator.py`, `worker.py`, `protocol.py`, `ane_offload.py`, `stage_model.py`, `http_server.py`, `shard_qwen4.py`, and `vram_calc.py` (`--wire-mode raw`, `QWEN4_TCP_CONNS=1`, `QWEN4_TCP_QOS=be`, `--pipeline-slots 4 --micro-batch-max 4 --max-concurrency 16`, `prefill_chunk=512`, `mtp_prime_tail_tokens=4096`, `default_draft_k=3`, `awdl_killer=false`, and `9/13/9/9` sharding). Inspect side-by-side differences anytime via `./scripts/cluster_ctl.sh config compare`.
+  4. Reshard `10/12/9/9 → 9/13/9/9` (`src/shard_qwen4.py --profile ethernet` or 1-layer contiguous delta staging; zero 8 GB RAM increase) for **`~128+ tok/s`** with full `4×128k` safety — or `8/12/10/10` (`~134–138+ tok/s`) only if you cap context to `≤ 4×64k` / `16×4k` or run four 16 GB Macs.
   5. Run a 2-minute live sweep over `batch_draft_k ∈ {1, 2, 3}`, `pipeline_slots ∈ {4, 5}`, and `micro_batch_max ∈ {2, 3, 4}` to lock exact Ethernet defaults.
 
 ---

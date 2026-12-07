@@ -1,0 +1,68 @@
+{
+  "profile": "wifi",
+  "description": "2.4 GHz Wi-Fi (shared half-duplex radio, ~48-74 ms airtime/loop): wht665 wire, 4-socket TCP striping, 5 pipeline slots, Topology F 10/12/9/9 split",
+  "topology": "F",
+  "sharding": {
+    "split": [10, 12, 9, 9],
+    "split_label": "10/12/9/9",
+    "custom_split": "10,12,9,9",
+    "stage_dir_suffix": "-10-12-9-9",
+    "r1_stage_dir_suffix": "-10-12-9-9",
+    "qsa_per_rank": [3, 3, 2, 2],
+    "ram_gb": [16, 16, 8, 8],
+    "kv_bits": [8, 8, 4, 84],
+    "alternative_splits": {
+      "legacy_10_14_8_8": [10, 14, 8, 8],
+      "short_ctx_or_all16": [8, 12, 10, 10]
+    }
+  },
+  "transport": {
+    "wire_mode": "wht665",
+    "default_wire_int8": true,
+    "tcp_conns": 4,
+    "tcp_qos": "vo",
+    "tcp_buf_kb": 2048,
+    "tcp_local_slowstart_flightsize": 32,
+    "awdl_killer": true
+  },
+  "pipeline": {
+    "pipeline_slots": 5,
+    "micro_batch_max": 4,
+    "max_concurrency": 20,
+    "max_ring_inflight": 20,
+    "max_active_tokens": 540672,
+    "prefill_chunk": 128,
+    "default_draft_k": 4,
+    "adaptive_k0_at": 5,
+    "batch_draft_k": 1,
+    "mtp_prime_tail_tokens": 0,
+    "fast_verify": true
+  },
+  "ane": {
+    "prefill_mode": "auto",
+    "prefill_min_tokens": 256,
+    "decode_mode": "auto",
+    "decode_net_threshold_ms": 35.0,
+    "decode_min_inflight_batches": 5,
+    "decode_r0_q_threshold_ms": 45.0
+  },
+  "model": {
+    "draft_lm_head_bits": 4,
+    "ple_interleaved": true,
+    "ple_cache_rows": 524288,
+    "compile_mlp": true,
+    "async_unpack": true,
+    "zinc_moe": true,
+    "async_eval_stride": 2,
+    "os_reserve_mb": 2048
+  },
+  "expected_metrics": {
+    "ring_comms_ms": "48-74 radio airtime / 87-153 total net",
+    "wire_delta_ppl": 0.0094,
+    "single_user_tps": "9.6 (K=1)",
+    "conc8_tps": "65.2 (4xB=2)",
+    "saturated_decode_tps": "100.1 (5xB=4, conc=20, ANE decode ON)",
+    "sustained_prefill_tps": "168 (ANE V2)",
+    "ram_4x128k_r2_r3_gib": [5.46, 5.71]
+  }
+}

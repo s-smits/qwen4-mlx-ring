@@ -25,6 +25,7 @@ for _p in (str(_CLUSTER_DIR / "vendor"), str(_CLUSTER_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from cluster_config import ClusterConfig, env_int, get_cluster_config, load_cluster_config  # noqa: E402
 from prefix_disk import DiskPrefixStore  # noqa: E402
 from protocol import (  # noqa: E402
     FLAG_FAST_VERIFY, FLAG_RESTORE_OK, FLAG_SAVE_PREFIX, FLAG_VERIFY, FLAG_WIRE_ANY,
@@ -41,7 +42,8 @@ class AsyncSender:
 
     def __init__(self, name: str, host: str, port: int, n_conns: Optional[int] = None) -> None:
         self.name, self.host, self.port = name, host, port
-        n = int(os.environ.get("QWEN4_TCP_CONNS", "4") or "4") if n_conns is None else int(n_conns)
+        default_conns = get_cluster_config().transport.tcp_conns
+        n = env_int("QWEN4_TCP_CONNS", default_conns) if n_conns is None else int(n_conns)
         self._n_conns = max(1, min(8, n))
         self._qs = [queue.Queue() for _ in range(self._n_conns)]
         self._socks: list[Optional[socket.socket]] = [None] * self._n_conns
@@ -216,23 +218,31 @@ def _warmup_stage(rank: int, model: Qwen4StageModel) -> None:
 def run_worker(
     rank: int, listen_port: int, next_host: str, next_port: int,
     upstream_host: Optional[str] = None, stage_dir: Optional[Path] = None,
-    kv_bits: int = 8, ple_interleaved: bool = True, ple_cache_rows: int = 524288,
-    compile_mlp: bool = True, async_unpack: bool = True,
+    kv_bits: Optional[int] = None, ple_interleaved: Optional[bool] = None,
+    ple_cache_rows: Optional[int] = None, compile_mlp: Optional[bool] = None,
+    async_unpack: Optional[bool] = None, cluster_cfg: Optional[ClusterConfig] = None,
 ) -> None:
-    stage_dir = stage_dir or (_CLUSTER_DIR / "weights")
+    cfg = cluster_cfg if cluster_cfg is not None else get_cluster_config()
+    stage_dir = stage_dir or cfg.default_stage_dir(_CLUSTER_DIR, rank)
+    kv_bits = cfg.kv_bits_for_rank(rank) if kv_bits is None else int(kv_bits)
+    ple_interleaved = cfg.model.ple_interleaved if ple_interleaved is None else bool(ple_interleaved)
+    ple_cache_rows = cfg.model.ple_cache_rows if ple_cache_rows is None else int(ple_cache_rows)
+    compile_mlp = cfg.model.compile_mlp if compile_mlp is None else bool(compile_mlp)
+    async_unpack = cfg.model.async_unpack if async_unpack is None else bool(async_unpack)
     low_ram = False
     try:
         total_ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         low_ram = total_ram <= 9 * (1024**3)
         cache_cap = (64 if low_ram else 512) * 1024 * 1024
         mx.set_cache_limit(cache_cap)
-        os_reserve_mb = int(os.environ.get("QWEN4_OS_RESERVE_MB", "2048") or "2048")
+        os_reserve_mb = env_int("QWEN4_OS_RESERVE_MB", cfg.model.os_reserve_mb)
         wired_cap = max(2048 * 1024 * 1024, total_ram - os_reserve_mb * 1024 * 1024)
         if hasattr(mx, "set_wired_limit"):
             try:
                 prev_w = mx.set_wired_limit(wired_cap)
                 print(
-                    f"[rank{rank}] MLX cache limit {cache_cap // (1024*1024)} MiB, "
+                    f"[rank{rank}] Profile={cfg.profile} ({cfg.sharding.split_label}, conns={env_int('QWEN4_TCP_CONNS', cfg.transport.tcp_conns)}, qos={cfg.transport.tcp_qos}) "
+                    f"MLX cache limit {cache_cap // (1024*1024)} MiB, "
                     f"wired limit {wired_cap // (1024*1024)} MiB (prev={int(prev_w) // (1024*1024)} MiB, "
                     f"RAM={total_ram // (1024**3)} GiB, reserve={os_reserve_mb} MiB)",
                     flush=True,
@@ -240,7 +250,7 @@ def run_worker(
             except Exception as w_exc:
                 print(f"[rank{rank}] WARNING: mx.set_wired_limit({wired_cap // (1024*1024)} MiB) failed: {w_exc}", flush=True)
         else:
-            print(f"[rank{rank}] MLX cache limit {cache_cap // (1024*1024)} MiB (RAM={total_ram // (1024**3)} GiB)", flush=True)
+            print(f"[rank{rank}] Profile={cfg.profile} MLX cache limit {cache_cap // (1024*1024)} MiB (RAM={total_ram // (1024**3)} GiB)", flush=True)
     except Exception:
         pass
 
@@ -413,19 +423,27 @@ def run_worker(
 
 def main() -> None:
     p = argparse.ArgumentParser()
+    p.add_argument("--profile", type=str, default=None, help="Cluster config profile (wifi | ethernet)")
+    p.add_argument("--config", type=str, default=None, help="Explicit JSON cluster config path")
     p.add_argument("--rank", type=int, required=True, choices=[1, 2, 3])
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--upstream-host", type=str, default=None)
     p.add_argument("--next-host", type=str, required=True)
     p.add_argument("--next-port", type=int, required=True)
-    p.add_argument("--stage-dir", type=str, default=str(_CLUSTER_DIR / "weights"))
-    p.add_argument("--kv-bits", type=int, default=8, choices=[0, 4, 8, 84])
-    p.add_argument("--ple-interleaved", action="store_true")
-    p.add_argument("--ple-cache-rows", type=int, default=524288)
-    p.add_argument("--compile-mlp", action="store_true")
-    p.add_argument("--async-unpack", action="store_true")
+    p.add_argument("--stage-dir", type=str, default=None)
+    p.add_argument("--kv-bits", type=int, default=None, choices=[0, 4, 8, 84])
+    p.add_argument("--ple-interleaved", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--ple-cache-rows", type=int, default=None)
+    p.add_argument("--compile-mlp", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--async-unpack", action=argparse.BooleanOptionalAction, default=None)
     a = p.parse_args()
-    run_worker(a.rank, a.port, a.next_host, a.next_port, a.upstream_host, Path(a.stage_dir), a.kv_bits, a.ple_interleaved, a.ple_cache_rows, a.compile_mlp, a.async_unpack)
+    cfg = load_cluster_config(profile=a.profile, config_path=a.config, activate=True)
+    stage_dir = Path(a.stage_dir) if a.stage_dir else cfg.default_stage_dir(_CLUSTER_DIR, a.rank)
+    run_worker(
+        a.rank, a.port, a.next_host, a.next_port, a.upstream_host, stage_dir,
+        a.kv_bits, a.ple_interleaved, a.ple_cache_rows, a.compile_mlp, a.async_unpack,
+        cluster_cfg=cfg,
+    )
 
 
 if __name__ == "__main__":

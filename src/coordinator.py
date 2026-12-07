@@ -31,6 +31,7 @@ for _p in (str(_CLUSTER_DIR / "vendor"), str(_CLUSTER_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from cluster_config import ClusterConfig, env_int, get_cluster_config, load_cluster_config  # noqa: E402
 from http_server import create_app  # noqa: E402
 from prefix_disk import DiskPrefixStore  # noqa: E402
 from protocol import (  # noqa: E402
@@ -72,6 +73,7 @@ class InFlightStep:
     t_send: float
     is_final_prefill: bool = False
     save_prefix: bool = False
+    chunk_start: int = 0
 
 
 @dataclass
@@ -133,24 +135,44 @@ def load_qwen4_tokenizer(stage_dir: Path):
 
 class DistributedQwen4Coordinator:
     def __init__(
-        self, stage_dir: Path, rank1_host: str, rank1_port: int, r3_listen_port: int = 19204,
-        load_mtp: bool = True, max_concurrency: int = 16, max_ring_inflight: int = 16,
-        max_active_tokens: int = 540672, default_min_cum_prob: float = 0.0,
-        draft_lm_head_bits: int = 4, kv_bits: int = 8, ple_interleaved: bool = True,
-        ple_cache_rows: int = 524288, default_fast_verify: bool = True,
-        micro_batch_max: int = 4, pipeline_slots: int = 4, adaptive_k0_at: int = 5,
-        batch_draft_k: int = 1, compile_mlp: bool = True, wire_mode: str = "wht665",
+        self, stage_dir: Optional[Path], rank1_host: str, rank1_port: int, r3_listen_port: int = 19204,
+        load_mtp: bool = True, max_concurrency: Optional[int] = None, max_ring_inflight: Optional[int] = None,
+        max_active_tokens: Optional[int] = None, default_min_cum_prob: float = 0.0,
+        draft_lm_head_bits: Optional[int] = None, kv_bits: Optional[int] = None,
+        ple_interleaved: Optional[bool] = None, ple_cache_rows: Optional[int] = None,
+        default_fast_verify: Optional[bool] = None, micro_batch_max: Optional[int] = None,
+        pipeline_slots: Optional[int] = None, adaptive_k0_at: Optional[int] = None,
+        batch_draft_k: Optional[int] = None, compile_mlp: Optional[bool] = None,
+        wire_mode: Optional[str] = None, default_prefill_chunk: Optional[int] = None,
+        default_draft_k: Optional[int] = None, mtp_prime_tail_tokens: Optional[int] = None,
+        cluster_cfg: Optional[ClusterConfig] = None,
     ) -> None:
-        self.stage_dir, self.rank1_host, self.rank1_port = stage_dir, rank1_host, rank1_port
-        self.load_mtp, self.default_fast_verify, self.compile_mlp = load_mtp, bool(default_fast_verify), bool(compile_mlp)
-        self.micro_batch_max = max(1, min(8, int(micro_batch_max)))
-        self.pipeline_slots = max(1, min(8, int(pipeline_slots)))
-        self.adaptive_k0_at, self.batch_draft_k = max(0, int(adaptive_k0_at)), max(0, min(4, int(batch_draft_k)))
-        self.draft_lm_head_bits, self.kv_bits = int(draft_lm_head_bits), int(kv_bits)
-        self.ple_interleaved, self.ple_cache_rows = bool(ple_interleaved), int(ple_cache_rows)
-        self.max_concurrency, self.max_ring_inflight, self.max_active_tokens = max_concurrency, max_ring_inflight, max_active_tokens
+        cfg = cluster_cfg if cluster_cfg is not None else get_cluster_config()
+        self.cluster_config = cfg
+        self.profile = cfg.profile
+        self.stage_dir = stage_dir if stage_dir is not None else cfg.default_stage_dir(_CLUSTER_DIR, 0)
+        self.rank1_host, self.rank1_port = rank1_host, rank1_port
+        self.load_mtp = bool(load_mtp)
+        self.default_fast_verify = cfg.pipeline.fast_verify if default_fast_verify is None else bool(default_fast_verify)
+        self.compile_mlp = cfg.model.compile_mlp if compile_mlp is None else bool(compile_mlp)
+        self.micro_batch_max = max(1, min(8, int(cfg.pipeline.micro_batch_max if micro_batch_max is None else micro_batch_max)))
+        self.pipeline_slots = max(1, min(8, int(cfg.pipeline.pipeline_slots if pipeline_slots is None else pipeline_slots)))
+        self.adaptive_k0_at = max(0, int(cfg.pipeline.adaptive_k0_at if adaptive_k0_at is None else adaptive_k0_at))
+        self.batch_draft_k = max(0, min(4, int(cfg.pipeline.batch_draft_k if batch_draft_k is None else batch_draft_k)))
+        self.default_prefill_chunk = max(16, min(1024, int(cfg.pipeline.prefill_chunk if default_prefill_chunk is None else default_prefill_chunk)))
+        self.default_draft_k = max(0, min(6, int(cfg.pipeline.default_draft_k if default_draft_k is None else default_draft_k)))
+        self.mtp_prime_tail_tokens = max(0, int(cfg.pipeline.mtp_prime_tail_tokens if mtp_prime_tail_tokens is None else mtp_prime_tail_tokens))
+        self.draft_lm_head_bits = int(cfg.model.draft_lm_head_bits if draft_lm_head_bits is None else draft_lm_head_bits)
+        self.kv_bits = int(cfg.kv_bits_for_rank(0) if kv_bits is None else kv_bits)
+        self.ple_interleaved = bool(cfg.model.ple_interleaved if ple_interleaved is None else ple_interleaved)
+        self.ple_cache_rows = int(cfg.model.ple_cache_rows if ple_cache_rows is None else ple_cache_rows)
+        self.max_concurrency = int(cfg.pipeline.max_concurrency if max_concurrency is None else max_concurrency)
+        self.max_ring_inflight = int(cfg.pipeline.max_ring_inflight if max_ring_inflight is None else max_ring_inflight)
+        self.max_active_tokens = int(cfg.pipeline.max_active_tokens if max_active_tokens is None else max_active_tokens)
         self.default_min_cum_prob = float(default_min_cum_prob)
-        self.wire_mode = wire_mode if wire_mode in WIRE_MODES else "wht665"
+        wm = cfg.transport.wire_mode if wire_mode is None else str(wire_mode).strip().lower()
+        self.wire_mode = wm if wm in WIRE_MODES else cfg.transport.wire_mode
+        self.default_wire_int8 = bool(cfg.transport.default_wire_int8 and self.wire_mode != "raw")
 
         self.default_temperature, self.default_top_p, self.default_top_k, self.default_min_p = 0.7, 0.95, 20, 0.0
         self.default_dry_multiplier, self.default_dry_base, self.default_dry_allowed_length, self.default_dry_penalty_last_n = 0.8, 1.75, 3, 1024
@@ -396,15 +418,16 @@ class DistributedQwen4Coordinator:
             req = ActiveRequest(
                 req_id=rid, prompt_tokens=prompt_tokens,
                 max_tokens=int(kw.pop("max_tokens", 4096)), temperature=float(kw.pop("temperature", 0.0)),
-                draft_k=int(kw.pop("draft_k", 4)),
+                draft_k=int(self.default_draft_k if kw.get("draft_k") is None else kw["draft_k"]),
                 min_cum_prob=self.default_min_cum_prob if kw.get("min_cum_prob") is None else float(kw["min_cum_prob"]),
-                wire_int8=bool(kw.pop("wire_int8", True)), prefill_chunk=int(kw.pop("prefill_chunk", 128)),
+                wire_int8=bool(self.default_wire_int8 if kw.get("wire_int8") is None else kw["wire_int8"]),
+                prefill_chunk=int(self.default_prefill_chunk if kw.get("prefill_chunk") is None else kw["prefill_chunk"]),
                 fast_verify=self.default_fast_verify if kw.get("fast_verify") is None else bool(kw["fast_verify"]),
                 loop=loop, future=fut, stream_q=kw.pop("stream_q", None),
                 parse_channels=parse_channels,
                 stream_parser=Qwen4StreamParser(start_in_thinking=start_in_thinking, tools=tools) if parse_channels else None,
                 force_tokens=list(force_tokens) if force_tokens is not None else None,
-                **{k: v for k, v in kw.items() if k not in ("min_cum_prob", "fast_verify") and hasattr(ActiveRequest, k)},
+                **{k: v for k, v in kw.items() if k not in ("draft_k", "wire_int8", "prefill_chunk", "min_cum_prob", "fast_verify") and hasattr(ActiveRequest, k)},
             )
             self._submit_q.put(req); self._cond.notify_all()
         if self._tap_subs:
@@ -647,7 +670,7 @@ class DistributedQwen4Coordinator:
                 ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
                 cap = (256 if ram <= 9 * (1024**3) else 512) * 1024 * 1024
                 mx.set_cache_limit(cap)
-                os_reserve_mb = int(os.environ.get("QWEN4_OS_RESERVE_MB", "2048") or "2048")
+                os_reserve_mb = env_int("QWEN4_OS_RESERVE_MB", self.cluster_config.model.os_reserve_mb)
                 wired_cap = max(2048 * 1024 * 1024, ram - os_reserve_mb * 1024 * 1024)
                 if hasattr(mx, "set_wired_limit"):
                     try:
@@ -669,7 +692,14 @@ class DistributedQwen4Coordinator:
                 0, self.stage_dir, draft_lm_head_bits=self.draft_lm_head_bits, kv_bits=self.kv_bits,
                 ple_interleaved=self.ple_interleaved, ple_cache_rows=self.ple_cache_rows, compile_mlp=self.compile_mlp,
             )
-            print(f"[rank0] Loaded Topology={self.model.topology} Coda {self.model.coda_ids} + MTP (draft={self.draft_lm_head_bits}b, kv={self.kv_bits}b, wire={self.wire_mode}) in {time.perf_counter()-t0:.2f}s", flush=True)
+            print(
+                f"[rank0] Profile={self.profile} ({self.cluster_config.sharding.split_label}) "
+                f"Loaded Topology={self.model.topology} Coda {self.model.coda_ids} + MTP "
+                f"(draft={self.draft_lm_head_bits}b, kv={self.kv_bits}b, wire={self.wire_mode}, "
+                f"slots={self.pipeline_slots}xB{self.micro_batch_max}, prefill_chunk={self.default_prefill_chunk}, "
+                f"mtp_tail={self.mtp_prime_tail_tokens}) in {time.perf_counter()-t0:.2f}s",
+                flush=True,
+            )
             tw0, width = time.perf_counter(), self.model.text.hc_count * self.model.text.hidden_size
             for sl in (1, 4):
                 c0, toks = self.model.make_cache(), mx.zeros((1, sl), dtype=mx.int32)
@@ -686,7 +716,10 @@ class DistributedQwen4Coordinator:
             self._engine_ready.set()
         self._engine_loop()
 
-    def _send_step(self, req: ActiveRequest, token_ids: List[int], kind: str, is_verify: bool = False, is_final_prefill: bool = False, save_prefix: bool = False) -> InFlightStep:
+    def _send_step(
+        self, req: ActiveRequest, token_ids: List[int], kind: str, is_verify: bool = False,
+        is_final_prefill: bool = False, save_prefix: bool = False, chunk_start: int = 0,
+    ) -> InFlightStep:
         sid = req.step_id; req.step_id += 1; req.busy = True
         aux = encode_commit_aux(req.prev_verify_len, req.prev_keep_len); req.prev_verify_len = req.prev_keep_len = 0
         req.pending_tx0 = self.model.begin_speculative(req.cache0, len(token_ids), batched=(req.fast_verify and 2 <= len(token_ids) <= 8)) if (is_verify and len(token_ids) > 1) else None
@@ -699,7 +732,7 @@ class DistributedQwen4Coordinator:
         flags = (FLAG_VERIFY if (is_verify and len(token_ids) > 1) else 0) | (wire_flag_for_mode(wmode) if wmode != "raw" else 0) | (FLAG_SAVE_PREFIX if save_prefix else 0) | (FLAG_FAST_VERIFY if req.fast_verify else 0)
         t_send = time.perf_counter()
         self._send_r1(MSG_STEP, req_id=req.req_id, step_id=sid, aux=aux, flags=flags, payload=pack_tokens_step_np(token_ids, next_toks))
-        return InFlightStep(req, sid, kind, token_ids, t_send, is_final_prefill, save_prefix)
+        return InFlightStep(req, sid, kind, token_ids, t_send, is_final_prefill, save_prefix, chunk_start=chunk_start)
 
     def _send_batch_step(self, entries: List[Tuple[ActiveRequest, List[int]]], is_verify: bool, wire_mode: str, fast_verify: bool) -> InFlightBatchStep:
         bid = self._batch_counter; self._batch_counter += 1
@@ -893,14 +926,15 @@ class DistributedQwen4Coordinator:
                 if len(in_flight) >= self.max_ring_inflight or pinf >= pcap: break
                 req = active[rid]
                 if req.finished or req.cancelled or req.prefill_done or req.prefill_pos >= len(req.prompt_tokens) or req.prefill_inflight >= pcap: continue
-                end = min(req.prefill_pos + req.prefill_chunk, len(req.prompt_tokens))
-                chunk = req.prompt_tokens[req.prefill_pos : end]; req.prefill_pos = end
+                chunk_start = req.prefill_pos
+                end = min(chunk_start + req.prefill_chunk, len(req.prompt_tokens))
+                chunk = req.prompt_tokens[chunk_start:end]; req.prefill_pos = end
                 if self._tap_subs and len(req.prompt_tokens) >= 256:
                     self._tap_emit({"type": "prefill", "req_id": req.req_id, "done": req.prefill_pos, "total": len(req.prompt_tokens)})
                 is_final = end == len(req.prompt_tokens)
                 save_pfx = is_final and req.parse_channels and 64 <= len(req.prompt_tokens) <= self._max_cached_prefix_tokens
                 try:
-                    in_flight.append(self._send_step(req, chunk, "prefill", is_final_prefill=is_final, save_prefix=save_pfx))
+                    in_flight.append(self._send_step(req, chunk, "prefill", is_final_prefill=is_final, save_prefix=save_pfx, chunk_start=chunk_start))
                 except Exception as exc:
                     print(f"[rank0] Prefill dispatch error req={req.req_id}: {exc}", flush=True)
                     _abort_dispatch([req], exc); break
@@ -1195,7 +1229,18 @@ class DistributedQwen4Coordinator:
         t_c0 = time.perf_counter()
         h_mode = ("last" if step.is_final_prefill else "none") if step.kind == "prefill" else "all"
         fuse_greedy = (h_mode != "none") and self.sampler.is_pure_greedy(req) and not req.collect_logprobs
-        fuse_prefill_mtp = (h_mode == "none") and req.use_mtp and bool(req.mtp_cache)
+        mtp_prime_off: Optional[int] = None
+        if step.kind == "prefill" and req.use_mtp and bool(req.mtp_cache):
+            tail = self.mtp_prime_tail_tokens
+            plen = len(req.prompt_tokens)
+            if tail > 0 and plen > tail:
+                tail_start = plen - tail
+                chunk_end = step.chunk_start + len(step.tokens)
+                if chunk_end > tail_start:
+                    mtp_prime_off = max(0, tail_start - step.chunk_start)
+            else:
+                mtp_prime_off = 0
+        fuse_prefill_mtp = (h_mode == "none") and (mtp_prime_off is not None)
         if is_verify and req.fast_verify and 2 <= len(step.tokens) <= 8 and h_mode == "all":
             logits, raw_h = self.model.forward_coda_batch(h_in, [req.cache0], speculative=True, eval_output=not fuse_greedy)
         else:
@@ -1207,7 +1252,11 @@ class DistributedQwen4Coordinator:
         st = self._build_stats((time.perf_counter() - step.t_send) * 1000.0, (time.perf_counter() - t_c0) * 1000.0, meta)
 
         if step.kind == "prefill":
-            if req.use_mtp: self._mtp_prime_chunk(req, raw_h, step.tokens)
+            if mtp_prime_off is not None:
+                if mtp_prime_off > 0:
+                    self._mtp_prime_chunk(req, raw_h[:, mtp_prime_off:, :], step.tokens[mtp_prime_off:])
+                else:
+                    self._mtp_prime_chunk(req, raw_h, step.tokens)
             if req.parse_channels and (req.prefill_pos >= len(req.prompt_tokens) or req.prefill_pos % 512 < req.prefill_chunk):
                 self._tap_emit({"type": "prefill", "req_id": req.req_id, "done": req.prefill_pos, "total": len(req.prompt_tokens)})
             if not step.is_final_prefill: return
@@ -1360,33 +1409,41 @@ class DistributedQwen4Coordinator:
 
 def main() -> None:
     p = argparse.ArgumentParser()
+    p.add_argument("--profile", type=str, default=None, help="Cluster config profile (wifi | ethernet)")
+    p.add_argument("--config", type=str, default=None, help="Explicit JSON cluster config path")
     p.add_argument("--rank1-host", type=str, required=True)
     p.add_argument("--rank1-port", type=int, default=19201)
     p.add_argument("--r3-port", type=int, default=19204)
     p.add_argument("--http-port", type=int, default=8127)
-    p.add_argument("--max-concurrency", type=int, default=16)
-    p.add_argument("--max-ring-inflight", type=int, default=16)
-    p.add_argument("--max-active-tokens", type=int, default=540672)
+    p.add_argument("--max-concurrency", type=int, default=None)
+    p.add_argument("--max-ring-inflight", type=int, default=None)
+    p.add_argument("--max-active-tokens", type=int, default=None)
     p.add_argument("--default-min-cum-prob", type=float, default=0.0)
-    p.add_argument("--stage-dir", type=str, default=str(_CLUSTER_DIR / "weights"))
-    p.add_argument("--draft-lm-head-bits", type=int, default=4, choices=[0, 2, 3, 4])
-    p.add_argument("--kv-bits", type=int, default=8, choices=[0, 4, 8, 84])
-    p.add_argument("--ple-interleaved", action="store_true")
-    p.add_argument("--ple-cache-rows", type=int, default=524288)
-    p.add_argument("--fast-verify", action="store_true")
+    p.add_argument("--stage-dir", type=str, default=None)
+    p.add_argument("--draft-lm-head-bits", type=int, default=None, choices=[0, 2, 3, 4])
+    p.add_argument("--kv-bits", type=int, default=None, choices=[0, 4, 8, 84])
+    p.add_argument("--ple-interleaved", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--ple-cache-rows", type=int, default=None)
+    p.add_argument("--fast-verify", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--no-mtp", action="store_true")
-    p.add_argument("--micro-batch-max", type=int, default=4)
-    p.add_argument("--pipeline-slots", type=int, default=4)
-    p.add_argument("--adaptive-k0-at", type=int, default=5)
-    p.add_argument("--batch-draft-k", type=int, default=1)
-    p.add_argument("--wire-mode", type=str, default="wht665", choices=sorted(WIRE_MODES.keys()))
-    p.add_argument("--compile-mlp", action="store_true")
+    p.add_argument("--micro-batch-max", type=int, default=None)
+    p.add_argument("--pipeline-slots", type=int, default=None)
+    p.add_argument("--adaptive-k0-at", type=int, default=None)
+    p.add_argument("--batch-draft-k", type=int, default=None)
+    p.add_argument("--prefill-chunk", type=int, default=None)
+    p.add_argument("--default-draft-k", type=int, default=None)
+    p.add_argument("--mtp-prime-tail-tokens", type=int, default=None)
+    p.add_argument("--wire-mode", type=str, default=None, choices=sorted(WIRE_MODES.keys()))
+    p.add_argument("--compile-mlp", action=argparse.BooleanOptionalAction, default=None)
     a = p.parse_args()
+    cfg = load_cluster_config(profile=a.profile, config_path=a.config, activate=True)
+    stage_dir = Path(a.stage_dir) if a.stage_dir else cfg.default_stage_dir(_CLUSTER_DIR, 0)
     coord = DistributedQwen4Coordinator(
-        Path(a.stage_dir), a.rank1_host, a.rank1_port, a.r3_port, not a.no_mtp, a.max_concurrency,
+        stage_dir, a.rank1_host, a.rank1_port, a.r3_port, not a.no_mtp, a.max_concurrency,
         a.max_ring_inflight, a.max_active_tokens, a.default_min_cum_prob, a.draft_lm_head_bits, a.kv_bits,
         a.ple_interleaved, a.ple_cache_rows, a.fast_verify, a.micro_batch_max, a.pipeline_slots,
         a.adaptive_k0_at, a.batch_draft_k, a.compile_mlp, a.wire_mode,
+        a.prefill_chunk, a.default_draft_k, a.mtp_prime_tail_tokens, cluster_cfg=cfg,
     )
     uvicorn.run(create_app(coord), host="0.0.0.0", port=a.http_port, log_level="info")
 

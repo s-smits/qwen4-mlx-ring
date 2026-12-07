@@ -34,6 +34,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import mlx.core as mx
 import numpy as np
 
+from cluster_config import env_int, env_str, get_cluster_config
+
 
 def _load_ane_lib() -> Optional[ctypes.CDLL]:
     p = Path(__file__).resolve().parent / "libane_bridge.dylib"
@@ -325,7 +327,8 @@ class AneStageOffload:
 
 def attach_ane_offload(model: Any) -> Optional[AneStageOffload]:
     """Optionally compile and bind M1+ ANE prefill offload kernels to a Qwen4StageModel."""
-    mode = os.environ.get("QWEN4_ANE", "auto").strip().lower()
+    ane_cfg = get_cluster_config().ane
+    mode = env_str("QWEN4_ANE", ane_cfg.prefill_mode).lower()
     if mode in ("0", "false", "no", "off"):
         return None
 
@@ -334,8 +337,7 @@ def attach_ane_offload(model: Any) -> Optional[AneStageOffload]:
         return None
 
     rank = int(getattr(model, "rank", 0))
-    default_min = 256
-    min_toks = int(os.environ.get("QWEN4_ANE_MIN_TOKENS", str(default_min)) or str(default_min))
+    min_toks = env_int("QWEN4_ANE_MIN_TOKENS", ane_cfg.prefill_min_tokens)
     layers = model.coda_layers if rank == 0 else model.layers
     eng = AneStageOffload(rank, min_toks, lib)
     n = eng.attach_layers(list(layers))
@@ -433,7 +435,20 @@ def _load_or_build_lut4_vocab(
 class AneVocabDraft:
     """Hardware-native 4-bit LUT4+scale ANE draft_lm_head with async CPU argmax for cross-micro-batch overlap."""
 
-    def __init__(self, lib: ctypes.CDLL, handle: int, vocab_rows: int, cin: int, fast_path: bool, compile_s: float, force: bool) -> None:
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        handle: int,
+        vocab_rows: int,
+        cin: int,
+        fast_path: bool,
+        compile_s: float,
+        force: bool,
+        *,
+        net_threshold_ms: float = 35.0,
+        min_inflight_batches: int = 5,
+        r0_q_threshold_ms: float = 45.0,
+    ) -> None:
         self._lib = lib
         self._handle = int(handle)
         self.vocab_rows = int(vocab_rows)
@@ -442,6 +457,9 @@ class AneVocabDraft:
         self.mode_label = "1x248k" if fast_path else "1x16x16k"
         self.compile_s = float(compile_s)
         self.force = bool(force)
+        self.net_threshold_ms = float(net_threshold_ms)
+        self.min_inflight_batches = max(1, int(min_inflight_batches))
+        self.r0_q_threshold_ms = float(r0_q_threshold_ms)
         self.calls = 0
         self._in_flight = False
         self._in_flight_B = 0
@@ -459,12 +477,11 @@ class AneVocabDraft:
             return False
         if self.force or self.is_fast_os:
             return True
-        # On macOS 15/26 (12.4 ms ANE vs 6.7-7.4 ms GPU), engage automatically on low-latency
-        # links (e.g. 1 GbE Ethernet, net < 35 ms) OR when Rank 0 is saturated (>=5 pipeline
-        # slots in flight or sustained Rank-0 inbox queueing >= 45 ms).
-        if net_ms_ema > 0.0 and net_ms_ema < 35.0:
+        # Thresholds come from configs/<profile>.json (wifi: net<35ms | inf>=5 | r0_q>=45ms;
+        # ethernet: net<35ms | inf>=2 | r0_q>=15ms so ANE engages immediately at conc>=8).
+        if net_ms_ema > 0.0 and net_ms_ema < self.net_threshold_ms:
             return True
-        return inflight_batches >= 5 or r0_q_ms_ema >= 45.0
+        return inflight_batches >= self.min_inflight_batches or r0_q_ms_ema >= self.r0_q_threshold_ms
 
     def submit_argmax_async(self, head_in_2d: mx.array) -> bool:
         if not self._handle or self._in_flight:
@@ -521,7 +538,8 @@ class AneVocabDraft:
 
 def attach_ane_vocab_draft(model: Any) -> Optional[AneVocabDraft]:
     """Optionally compile the Rank-0 4-bit LUT4+scale ANE draft_lm_head for cross-micro-batch decode overlap."""
-    mode = os.environ.get("QWEN4_ANE_DECODE", "auto").strip().lower()
+    ane_cfg = get_cluster_config().ane
+    mode = env_str("QWEN4_ANE_DECODE", ane_cfg.decode_mode).lower()
     if mode in ("0", "false", "no", "off"):
         return None
     if int(getattr(model, "rank", -1)) != 0:
@@ -553,10 +571,16 @@ def attach_ane_vocab_draft(model: Any) -> Optional[AneVocabDraft]:
     if not h:
         return None
     compile_s = time.perf_counter() - t0
-    eng = AneVocabDraft(lib, h, V, C, bool(fast_flag.value), compile_s, force=force)
+    eng = AneVocabDraft(
+        lib, h, V, C, bool(fast_flag.value), compile_s, force=force,
+        net_threshold_ms=ane_cfg.decode_net_threshold_ms,
+        min_inflight_batches=ane_cfg.decode_min_inflight_batches,
+        r0_q_threshold_ms=ane_cfg.decode_r0_q_threshold_ms,
+    )
     src = "cache" if from_cache else "fresh-km16"
     print(
-        f"[rank0] Enabled ANE LUT4+scale draft_lm_head ({eng.mode_label}, V={V}, {src}, force={force}, ready in {compile_s:.2f}s)",
+        f"[rank0] Enabled ANE LUT4+scale draft_lm_head ({eng.mode_label}, V={V}, {src}, force={force}, "
+        f"trig=net<{eng.net_threshold_ms:.0f}ms|inf>={eng.min_inflight_batches}|q>={eng.r0_q_threshold_ms:.0f}ms, ready in {compile_s:.2f}s)",
         flush=True,
     )
     return eng
